@@ -407,6 +407,17 @@ pub struct ModuleAliasEntry {
     pub scope_id: ScopeId,
 }
 
+/// R15 per-call-site lexical binding snapshot computed at the moment a
+/// `call_expression` is visited in source evaluation order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallSiteBindingState {
+    /// True if an unsupported binding construct is lexically active at this call site.
+    pub in_unsupported_binding_scope: bool,
+    /// True if an active parameter or in-scope `let`/`for` simple-identifier binding
+    /// matches the shadow lookup target for this call's `PathAnchor`.
+    pub shadowed_by_local: bool,
+}
+
 /// An un-resolved call expression extracted from a function body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawCallSite {
@@ -417,6 +428,7 @@ pub struct RawCallSite {
     pub receiver_is_self: bool,
     pub scope_id: ScopeId,
     pub inside_closure: bool,
+    pub binding_state: CallSiteBindingState,
     pub start_line: u32,
     pub start_col: u32,
     pub end_line: u32,
@@ -625,6 +637,100 @@ fn normalize_root_dir(root_dir: &str) -> String {
     }
 }
 
+/// R15 lexical frame for scope-accurate binding and shadow tracking.
+#[derive(Default)]
+struct LexicalFrame {
+    shadow_names: std::collections::BTreeSet<String>,
+    has_unsupported_binding: bool,
+}
+
+/// Stack of active lexical frames inside a single `function_item`.
+struct LexicalBindingEnv {
+    frames: Vec<LexicalFrame>,
+}
+
+impl LexicalBindingEnv {
+    fn with_params(fn_node: Node, ctx: &P2Ctx) -> Self {
+        let mut root = LexicalFrame::default();
+        let mut ignored_unsupported_params = false;
+        if let Some(params) = fn_node.child_by_field_name("parameters") {
+            let mut cur = params.walk();
+            for param in params.children(&mut cur) {
+                if param.kind() == "parameter"
+                    && let Some(p) = param.child_by_field_name("pattern")
+                {
+                    analyse_pattern(
+                        p,
+                        ctx,
+                        &mut root.shadow_names,
+                        &mut ignored_unsupported_params,
+                        true,
+                    );
+                }
+            }
+        }
+        LexicalBindingEnv { frames: vec![root] }
+    }
+
+    fn push_frame(&mut self) {
+        self.frames.push(LexicalFrame::default());
+    }
+
+    fn push_tainted_frame(&mut self) {
+        self.frames.push(LexicalFrame {
+            shadow_names: std::collections::BTreeSet::new(),
+            has_unsupported_binding: true,
+        });
+    }
+
+    fn pop_frame(&mut self) {
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+
+    fn apply_pattern(&mut self, pattern: Node, ctx: &P2Ctx) {
+        if let Some(frame) = self.frames.last_mut() {
+            analyse_pattern(
+                pattern,
+                ctx,
+                &mut frame.shadow_names,
+                &mut frame.has_unsupported_binding,
+                true,
+            );
+        }
+    }
+
+    fn in_unsupported_scope(&self) -> bool {
+        self.frames.iter().any(|f| f.has_unsupported_binding)
+    }
+
+    fn is_name_shadowed(&self, name: &str) -> bool {
+        self.frames.iter().any(|f| f.shadow_names.contains(name))
+    }
+
+    fn snapshot(
+        &self,
+        anchor: &PathAnchor,
+        callee_name: &str,
+        path_prefix: &[String],
+    ) -> CallSiteBindingState {
+        let shadowed_by_local = match anchor {
+            PathAnchor::None => self.is_name_shadowed(callee_name),
+            // Explicitly anchored paths cannot be shadowed by local value bindings.
+            PathAnchor::Crate | PathAnchor::SelfMod | PathAnchor::Super(_) => false,
+            PathAnchor::LocalMod | PathAnchor::ModuleAlias | PathAnchor::Unknown => path_prefix
+                .first()
+                .is_some_and(|first| self.is_name_shadowed(first)),
+        };
+
+        CallSiteBindingState {
+            in_unsupported_binding_scope: self.in_unsupported_scope(),
+            shadowed_by_local,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn p2_walk(
     node: Node,
@@ -633,6 +739,34 @@ fn p2_walk(
     mod_path: &[String],
     in_fn: bool,
     in_closure: bool,
+    defs: &mut Vec<FunctionDef>,
+    calls: &mut Vec<RawCallSite>,
+    mods: &mut Vec<ModDeclaration>,
+) {
+    let mut no_env: Option<LexicalBindingEnv> = None;
+    p2_walk_inner(
+        node,
+        ctx,
+        scope,
+        mod_path,
+        in_fn,
+        in_closure,
+        &mut no_env,
+        defs,
+        calls,
+        mods,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn p2_walk_inner(
+    node: Node,
+    ctx: &mut P2Ctx,
+    scope: ScopeId,
+    mod_path: &[String],
+    in_fn: bool,
+    in_closure: bool,
+    env: &mut Option<LexicalBindingEnv>,
     defs: &mut Vec<FunctionDef>,
     calls: &mut Vec<RawCallSite>,
     mods: &mut Vec<ModDeclaration>,
@@ -653,13 +787,14 @@ fn p2_walk(
                 let body = node.child_by_field_name("body").unwrap();
                 let mut cur = body.walk();
                 for child in body.children(&mut cur) {
-                    p2_walk(
+                    p2_walk_inner(
                         child,
                         ctx,
                         child_scope,
                         &child_path,
                         in_fn,
                         in_closure,
+                        env,
                         defs,
                         calls,
                         mods,
@@ -696,7 +831,7 @@ fn p2_walk(
             let start_line = (node.start_position().row + 1) as u32;
             let end_line = (node.end_position().row + 1) as u32;
 
-            // Analyse parameters and body for shadowing/unsupported bindings
+            // Keep R14 FunctionBodyAnalysis summary intact for existing tests/flags.
             let body_analysis = analyse_function_body(node, ctx);
 
             defs.push(FunctionDef {
@@ -714,20 +849,187 @@ fn p2_walk(
                 body_analysis,
             });
 
+            // Every function_item (top-level or nested) gets an isolated lexical env.
             if let Some(body) = node.child_by_field_name("body") {
-                let mut cur = body.walk();
-                for child in body.children(&mut cur) {
-                    p2_walk(
-                        child, ctx, scope, mod_path, true, in_closure, defs, calls, mods,
+                let mut fn_env = Some(LexicalBindingEnv::with_params(node, ctx));
+                p2_walk_inner(
+                    body,
+                    ctx,
+                    scope,
+                    mod_path,
+                    true,
+                    in_closure,
+                    &mut fn_env,
+                    defs,
+                    calls,
+                    mods,
+                );
+            }
+            return;
+        }
+        "closure_expression" => {
+            // Preserve InsideClosure semantics and isolate any closure bindings.
+            if let Some(e) = env.as_mut() {
+                e.push_frame();
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                p2_walk_inner(
+                    body, ctx, scope, mod_path, in_fn, true, env, defs, calls, mods,
+                );
+            }
+            if let Some(e) = env.as_mut() {
+                e.pop_frame();
+            }
+            return;
+        }
+        "block" if env.is_some() => {
+            if let Some(e) = env.as_mut() {
+                e.push_frame();
+            }
+            let mut cur = node.walk();
+            for child in node.children(&mut cur) {
+                p2_walk_inner(
+                    child, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            if let Some(e) = env.as_mut() {
+                e.pop_frame();
+            }
+            return;
+        }
+        "let_declaration" if env.is_some() => {
+            // 1. Evaluate initializer in current scope BEFORE pattern binds.
+            if let Some(val) = node.child_by_field_name("value") {
+                p2_walk_inner(
+                    val, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            // 2. For `let ... else { alt }`, alt runs in an isolated child frame
+            //    and cannot observe `pattern`.
+            if let Some(alt) = node.child_by_field_name("alternative") {
+                if let Some(e) = env.as_mut() {
+                    e.push_frame();
+                }
+                p2_walk_inner(
+                    alt, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+                if let Some(e) = env.as_mut() {
+                    e.pop_frame();
+                }
+            }
+            // 3. Apply pattern to current frame for subsequent statements only.
+            //    Simple idents shadow normally without tainting the block.
+            if let Some(pat) = node.child_by_field_name("pattern")
+                && let Some(e) = env.as_mut()
+            {
+                e.apply_pattern(pat, ctx);
+            }
+            return;
+        }
+        "for_expression" if env.is_some() => {
+            // 1. Evaluate iterator expression in outer scope.
+            if let Some(val) = node.child_by_field_name("value") {
+                p2_walk_inner(
+                    val, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            // 2. Push child frame for loop body; simple ident shadows without tainting.
+            if let Some(e) = env.as_mut() {
+                e.push_frame();
+            }
+            if let Some(pat) = node.child_by_field_name("pattern")
+                && let Some(e) = env.as_mut()
+            {
+                e.apply_pattern(pat, ctx);
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                p2_walk_inner(
+                    body, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            if let Some(e) = env.as_mut() {
+                e.pop_frame();
+            }
+            return;
+        }
+        "match_expression" if env.is_some() => {
+            // 1. Evaluate scrutinee in outer scope.
+            if let Some(val) = node.child_by_field_name("value") {
+                p2_walk_inner(
+                    val, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            // 2. Each match_arm guard (match_pattern.condition) and body run in
+            //    a conservatively tainted child frame.
+            if let Some(match_block) = node.child_by_field_name("body") {
+                let mut cur = match_block.walk();
+                for arm in match_block.children(&mut cur) {
+                    if arm.kind() != "match_arm" {
+                        continue;
+                    }
+                    if let Some(e) = env.as_mut() {
+                        e.push_tainted_frame();
+                    }
+                    if let Some(match_pat) = arm.child_by_field_name("pattern")
+                        && let Some(guard) = match_pat.child_by_field_name("condition")
+                    {
+                        p2_walk_inner(
+                            guard, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                        );
+                    }
+                    if let Some(arm_val) = arm.child_by_field_name("value") {
+                        p2_walk_inner(
+                            arm_val, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls,
+                            mods,
+                        );
+                    }
+                    if let Some(e) = env.as_mut() {
+                        e.pop_frame();
+                    }
+                }
+            }
+            return;
+        }
+        "if_expression" if env.is_some() => {
+            let mut pushed_taint = false;
+            if let Some(cond) = node.child_by_field_name("condition") {
+                pushed_taint = walk_branch_condition(
+                    cond, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            if let Some(conseq) = node.child_by_field_name("consequence") {
+                p2_walk_inner(
+                    conseq, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            if pushed_taint && let Some(e) = env.as_mut() {
+                e.pop_frame();
+            }
+            // `else_clause` does not see `let_condition` / `let_chain` bindings.
+            if let Some(alt) = node.child_by_field_name("alternative") {
+                let mut cur = alt.walk();
+                for child in alt.named_children(&mut cur) {
+                    p2_walk_inner(
+                        child, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
                     );
                 }
             }
             return;
         }
-        "closure_expression" => {
-            let mut cur = node.walk();
-            for child in node.children(&mut cur) {
-                p2_walk(child, ctx, scope, mod_path, in_fn, true, defs, calls, mods);
+        "while_expression" if env.is_some() => {
+            let mut pushed_taint = false;
+            if let Some(cond) = node.child_by_field_name("condition") {
+                pushed_taint = walk_branch_condition(
+                    cond, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                p2_walk_inner(
+                    body, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            if pushed_taint && let Some(e) = env.as_mut() {
+                e.pop_frame();
             }
             return;
         }
@@ -743,7 +1045,7 @@ fn p2_walk(
             return;
         }
         "call_expression" => {
-            if let Some(cs) = p2_call_site(node, ctx, scope, in_closure) {
+            if let Some(cs) = p2_call_site(node, ctx, scope, in_closure, env.as_ref()) {
                 calls.push(cs);
             }
             // fall through to recurse for nested calls
@@ -752,9 +1054,69 @@ fn p2_walk(
     }
     let mut cur = node.walk();
     for child in node.children(&mut cur) {
-        p2_walk(
-            child, ctx, scope, mod_path, in_fn, in_closure, defs, calls, mods,
+        p2_walk_inner(
+            child, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
         );
+    }
+}
+
+/// Walk an `if_expression` / `while_expression` condition explicitly.
+/// Returns `true` if a tainted child frame was pushed for the branch/loop body.
+#[allow(clippy::too_many_arguments)]
+fn walk_branch_condition(
+    cond: Node,
+    ctx: &mut P2Ctx,
+    scope: ScopeId,
+    mod_path: &[String],
+    in_fn: bool,
+    in_closure: bool,
+    env: &mut Option<LexicalBindingEnv>,
+    defs: &mut Vec<FunctionDef>,
+    calls: &mut Vec<RawCallSite>,
+    mods: &mut Vec<ModDeclaration>,
+) -> bool {
+    match cond.kind() {
+        "let_condition" => {
+            if let Some(val) = cond.child_by_field_name("value") {
+                p2_walk_inner(
+                    val, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                );
+            }
+            if let Some(e) = env.as_mut() {
+                e.push_tainted_frame();
+            }
+            true
+        }
+        "let_chain" => {
+            let mut pushed_taint = false;
+            let mut cur = cond.walk();
+            for op in cond.named_children(&mut cur) {
+                if op.kind() == "let_condition" {
+                    if let Some(val) = op.child_by_field_name("value") {
+                        p2_walk_inner(
+                            val, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                        );
+                    }
+                    if !pushed_taint {
+                        if let Some(e) = env.as_mut() {
+                            e.push_tainted_frame();
+                        }
+                        pushed_taint = true;
+                    }
+                } else {
+                    p2_walk_inner(
+                        op, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+                    );
+                }
+            }
+            pushed_taint
+        }
+        _ => {
+            p2_walk_inner(
+                cond, ctx, scope, mod_path, in_fn, in_closure, env, defs, calls, mods,
+            );
+            false
+        }
     }
 }
 
@@ -1022,7 +1384,13 @@ fn p2_extend_path(node: Node, ctx: &P2Ctx, mod_path: &[String], state: &mut UseP
     }
 }
 
-fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Option<RawCallSite> {
+fn p2_call_site(
+    node: Node,
+    ctx: &P2Ctx,
+    scope: ScopeId,
+    in_closure: bool,
+    env: Option<&LexicalBindingEnv>,
+) -> Option<RawCallSite> {
     let func = node.child_by_field_name("function")?;
     let sl = (node.start_position().row + 1) as u32;
     let sc = (node.start_position().column + 1) as u32;
@@ -1035,6 +1403,9 @@ fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Op
             if name.is_empty() {
                 return None;
             }
+            let binding_state = env
+                .map(|e| e.snapshot(&PathAnchor::None, &name, &[]))
+                .unwrap_or_default();
             Some(RawCallSite {
                 callee_name: name,
                 path_prefix: vec![],
@@ -1043,6 +1414,7 @@ fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Op
                 receiver_is_self: false,
                 scope_id: scope,
                 inside_closure: in_closure,
+                binding_state,
                 start_line: sl,
                 start_col: sc,
                 end_line: el,
@@ -1056,6 +1428,9 @@ fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Op
                 return None;
             }
             let (prefix, anchor) = p2_scoped_prefix(func, ctx);
+            let binding_state = env
+                .map(|e| e.snapshot(&anchor, &callee, &prefix))
+                .unwrap_or_default();
             Some(RawCallSite {
                 callee_name: callee,
                 path_prefix: prefix,
@@ -1064,6 +1439,7 @@ fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Op
                 receiver_is_self: false,
                 scope_id: scope,
                 inside_closure: in_closure,
+                binding_state,
                 start_line: sl,
                 start_col: sc,
                 end_line: el,
@@ -1075,6 +1451,12 @@ fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Op
             let callee = ctx.text(field).to_string();
             let value = func.child_by_field_name("value")?;
             let is_self = value.kind() == "self";
+            let binding_state = env
+                .map(|e| CallSiteBindingState {
+                    in_unsupported_binding_scope: e.in_unsupported_scope(),
+                    shadowed_by_local: false,
+                })
+                .unwrap_or_default();
             Some(RawCallSite {
                 callee_name: callee,
                 path_prefix: vec![],
@@ -1083,6 +1465,7 @@ fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Op
                 receiver_is_self: is_self,
                 scope_id: scope,
                 inside_closure: in_closure,
+                binding_state,
                 start_line: sl,
                 start_col: sc,
                 end_line: el,
@@ -1097,6 +1480,7 @@ fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Op
             receiver_is_self: false,
             scope_id: scope,
             inside_closure: in_closure,
+            binding_state: CallSiteBindingState::default(),
             start_line: sl,
             start_col: sc,
             end_line: el,

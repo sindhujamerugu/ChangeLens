@@ -892,20 +892,14 @@ fn resolve_free_call(
 ) -> CallOutcome {
     let body = &caller.body_analysis;
 
-    // Rule 0.2–0.5 (§9.1).
+    // Rule 0.2–0.5 (R15 lexical binding-scope amendment to R14 §9.1).
     if body.has_function_body_use {
         return CallOutcome::Unresolved(UnresolvedReason::FunctionBodyImport, Vec::new());
     }
-    if body.has_unsupported_bindings || body.has_unsupported_params {
+    if body.has_unsupported_params || call.binding_state.in_unsupported_binding_scope {
         return CallOutcome::Unresolved(UnresolvedReason::UnsupportedBindingForm, Vec::new());
     }
-    if call.path_anchor == PathAnchor::None {
-        if body.shadow_names.contains(&call.callee_name) {
-            return CallOutcome::Unresolved(UnresolvedReason::PossibleLocalShadow, Vec::new());
-        }
-    } else if let Some(first) = call.path_prefix.first()
-        && body.shadow_names.contains(first)
-    {
+    if call.binding_state.shadowed_by_local {
         return CallOutcome::Unresolved(UnresolvedReason::PossibleLocalShadow, Vec::new());
     }
 
@@ -1958,9 +1952,11 @@ mod tests {
     #[test]
     fn gi6_unsupported_binding_all_bare_calls_unresolved() {
         let r = TestRepo::new();
+        // R15 amendment: simple `for _x in v` no longer taints unrelated calls;
+        // destructuring `for (_a, _b) in v` remains conservatively tainted inside the loop body.
         r.write(
             "src/lib.rs",
-            "fn foo() {}\nfn run(v: &[i32]) { for _x in v { foo(); } }\n",
+            "fn foo() {}\nfn run(v: &[(i32, i32)]) { for (_a, _b) in v { foo(); } }\n",
         );
         r.commit("init");
         let b = r.build();
@@ -2448,5 +2444,297 @@ mod tests {
         let run = &nodes_named(&b, "run")[0].id;
         let work = &nodes_named(&b, "work")[0].id;
         assert!(has_edge(&b, run, work));
+    }
+
+    // -----------------------------------------------------------------------
+    // R15 Lexical Binding-Scope Tracking regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn r15_call_before_if_let_and_in_else_resolve_while_then_is_tainted() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn before() {}\nfn opt() -> Option<i32> { None }\nfn in_then() {}\nfn in_else() {}\nfn run() {\n    before();\n    if let Some(_x) = opt() {\n        in_then();\n    } else {\n        in_else();\n    }\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        assert!(has_edge(&b, run, &nodes_named(&b, "before")[0].id));
+        assert!(has_edge(&b, run, &nodes_named(&b, "opt")[0].id));
+        assert!(has_edge(&b, run, &nodes_named(&b, "in_else")[0].id));
+        assert_eq!(
+            unresolved_for(&b, "in_then")[0].reason,
+            UnresolvedReason::UnsupportedBindingForm
+        );
+    }
+
+    #[test]
+    fn r15_simple_for_resolves_iter_body_and_after() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn items() -> [i32; 1] { [1] }\nfn inner() {}\nfn after() {}\nfn run() {\n    for x in items() {\n        let _ = x;\n        inner();\n    }\n    after();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        assert!(has_edge(&b, run, &nodes_named(&b, "items")[0].id));
+        assert!(has_edge(&b, run, &nodes_named(&b, "inner")[0].id));
+        assert!(has_edge(&b, run, &nodes_named(&b, "after")[0].id));
+    }
+
+    #[test]
+    fn r15_simple_for_shadows_matching_callee_only_inside_loop() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn items() -> [i32; 1] { [1] }\nfn helper() {}\nfn run() {\n    for helper in items() {\n        helper();\n    }\n    helper();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        assert!(has_edge(&b, run, &nodes_named(&b, "items")[0].id));
+        let u = unresolved_for(&b, "helper");
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].call_site_start_line, 5);
+        assert_eq!(u[0].reason, UnresolvedReason::PossibleLocalShadow);
+        assert!(has_edge(&b, run, &nodes_named(&b, "helper")[0].id));
+    }
+
+    #[test]
+    fn r15_destructuring_for_taints_body_only() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn items() -> [(i32, i32); 1] { [(1, 2)] }\nfn inner() {}\nfn after() {}\nfn run() {\n    for (_a, _b) in items() {\n        inner();\n    }\n    after();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        assert!(has_edge(&b, run, &nodes_named(&b, "items")[0].id));
+        assert!(has_edge(&b, run, &nodes_named(&b, "after")[0].id));
+        assert_eq!(
+            unresolved_for(&b, "inner")[0].reason,
+            UnresolvedReason::UnsupportedBindingForm
+        );
+    }
+
+    #[test]
+    fn r15_match_scrutinee_and_after_resolve_while_guard_and_arm_tainted() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn get_val() -> Option<i32> { None }\nfn guard() -> bool { true }\nfn arm() {}\nfn after() {}\nfn run() {\n    match get_val() {\n        Some(_x) if guard() => arm(),\n        _ => {},\n    }\n    after();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        assert!(has_edge(&b, run, &nodes_named(&b, "get_val")[0].id));
+        assert!(has_edge(&b, run, &nodes_named(&b, "after")[0].id));
+        assert_eq!(
+            unresolved_for(&b, "guard")[0].reason,
+            UnresolvedReason::UnsupportedBindingForm
+        );
+        assert_eq!(
+            unresolved_for(&b, "arm")[0].reason,
+            UnresolvedReason::UnsupportedBindingForm
+        );
+    }
+
+    #[test]
+    fn r15_let_else_distinguishes_simple_vs_destructuring() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn load() -> Option<i32> { None }\nfn fallback() {}\nfn after_simple() {}\nfn after_destr() {}\nfn simple_case() {\n    let x = load() else { fallback(); return; };\n    let _ = x;\n    after_simple();\n}\nfn destr_case() {\n    let Some(_x) = load() else { fallback(); return; };\n    after_destr();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let simple = &nodes_named(&b, "simple_case")[0].id;
+        let destr = &nodes_named(&b, "destr_case")[0].id;
+        assert!(has_edge(&b, simple, &nodes_named(&b, "load")[0].id));
+        assert!(has_edge(&b, simple, &nodes_named(&b, "fallback")[0].id));
+        assert!(has_edge(&b, simple, &nodes_named(&b, "after_simple")[0].id));
+
+        assert!(has_edge(&b, destr, &nodes_named(&b, "load")[0].id));
+        assert!(has_edge(&b, destr, &nodes_named(&b, "fallback")[0].id));
+        assert_eq!(
+            unresolved_for(&b, "after_destr")[0].reason,
+            UnresolvedReason::UnsupportedBindingForm
+        );
+    }
+
+    #[test]
+    fn r15_block_scope_exit_and_self_initializer() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn helper() -> i32 { 1 }\nfn run() {\n    {\n        let helper = helper();\n        helper();\n        let _ = helper;\n    }\n    helper();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        let helper = &nodes_named(&b, "helper")[0].id;
+        let resolved_edges = edges_between(&b, run, helper);
+        // Line 4 (RHS initializer) and line 8 (after inner block exits) resolve!
+        assert_eq!(resolved_edges.len(), 2);
+        let u = unresolved_for(&b, "helper");
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].call_site_start_line, 5);
+        assert_eq!(u[0].reason, UnresolvedReason::PossibleLocalShadow);
+    }
+
+    #[test]
+    fn r15_let_chain_and_while_let_scoped_correctly() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn first() -> Option<i32> { None }\nfn second() -> Option<i32> { None }\nfn body() {}\nfn alt() {}\nfn next() -> Option<i32> { None }\nfn done() {}\nfn run_if() {\n    if let Some(_a) = first() && let Some(_b) = second() {\n        body();\n    } else {\n        alt();\n    }\n}\nfn run_while() {\n    while let Some(_x) = next() {\n        body();\n    }\n    done();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run_if = &nodes_named(&b, "run_if")[0].id;
+        let run_while = &nodes_named(&b, "run_while")[0].id;
+        assert!(has_edge(&b, run_if, &nodes_named(&b, "first")[0].id));
+        assert!(has_edge(&b, run_if, &nodes_named(&b, "alt")[0].id));
+        assert_eq!(
+            unresolved_for(&b, "second")[0].reason,
+            UnresolvedReason::UnsupportedBindingForm
+        );
+        assert!(has_edge(&b, run_while, &nodes_named(&b, "next")[0].id));
+        assert!(has_edge(&b, run_while, &nodes_named(&b, "done")[0].id));
+        let body_u = unresolved_for(&b, "body");
+        assert_eq!(body_u.len(), 2);
+        assert!(
+            body_u
+                .iter()
+                .all(|u| u.reason == UnresolvedReason::UnsupportedBindingForm)
+        );
+    }
+
+    #[test]
+    fn r15_explicit_path_anchors_never_shadowed_by_locals() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "mod foo {\n    pub fn bar() {}\n    pub mod sub {\n        pub fn call_super() {\n            let foo = 1;\n            let _ = foo;\n            super::bar();\n        }\n    }\n}\nfn run() {\n    let foo = 1;\n    let _ = foo;\n    crate::foo::bar();\n    self::foo::bar();\n}\nfn alias_shadowed() {\n    let foo = 1;\n    let _ = foo;\n    foo::bar();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        let bar = &nodes_named(&b, "bar")[0].id;
+        let call_super = &nodes_named(&b, "call_super")[0].id;
+        // crate::foo::bar() and self::foo::bar() resolve despite local `foo`.
+        assert_eq!(edges_between(&b, run, bar).len(), 2);
+        // super::bar() resolves despite local `foo`.
+        assert!(has_edge(&b, call_super, bar));
+        // Unanchored `foo::bar()` IS shadowed by local `foo`.
+        let u = unresolved_for(&b, "bar");
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].caller_id.fn_name, "alias_shadowed");
+        assert_eq!(u[0].reason, UnresolvedReason::PossibleLocalShadow);
+    }
+
+    #[test]
+    fn r15_closure_and_nested_fn_isolation_preserved() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn helper() {}\nfn outer() {\n    let _c = |helper: i32| {\n        let _d = || { helper(); };\n        helper();\n    };\n    fn inner() {\n        let (_a, _b) = (1, 2);\n        helper();\n    }\n    helper();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let outer = &nodes_named(&b, "outer")[0].id;
+        let helper = &nodes_named(&b, "helper")[0].id;
+        assert!(has_edge(&b, outer, helper));
+        let u = unresolved_for(&b, "helper");
+        let closure_count = u
+            .iter()
+            .filter(|x| x.reason == UnresolvedReason::InsideClosure)
+            .count();
+        let inner_unsupported = u
+            .iter()
+            .filter(|x| x.reason == UnresolvedReason::UnsupportedBindingForm)
+            .count();
+        assert_eq!(closure_count, 2);
+        assert_eq!(inner_unsupported, 1);
+    }
+
+    #[test]
+    fn r15_destructuring_let_only_taints_subsequent_statements() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn make() -> (i32, i32) { (1, 2) }\nfn after() {}\nfn run() {\n    let (_a, _b) = make();\n    after();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let run = &nodes_named(&b, "run")[0].id;
+        assert!(has_edge(&b, run, &nodes_named(&b, "make")[0].id));
+        assert_eq!(
+            unresolved_for(&b, "after")[0].reason,
+            UnresolvedReason::UnsupportedBindingForm
+        );
+    }
+
+    #[test]
+    fn r15_parameter_shadow_and_determinism() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn helper() {}\nfn shadowed(helper: fn()) {\n    {\n        helper();\n    }\n}\n",
+        );
+        r.commit("init");
+        let b1 = r.build();
+        let b2 = r.build();
+        assert_eq!(
+            unresolved_for(&b1, "helper")[0].reason,
+            UnresolvedReason::PossibleLocalShadow
+        );
+        assert_eq!(b1.unresolved_calls, b2.unresolved_calls);
+        assert_eq!(b1.graph.edge_count(), b2.graph.edge_count());
+    }
+
+    #[test]
+    fn r15_nested_fn_inside_closure_preserves_inside_closure_and_isolation() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn helper() {}\nfn outer() {\n    let _c = || {\n        fn inner_in_closure() {\n            let (_a, _b) = (1, 2);\n            helper();\n        }\n        inner_in_closure();\n        helper();\n    };\n    helper();\n}\n",
+        );
+        r.commit("init");
+        let b = r.build();
+        let outer = &nodes_named(&b, "outer")[0].id;
+        let helper = &nodes_named(&b, "helper")[0].id;
+
+        // Outer call after the closure is unaffected by closure or nested fn bindings.
+        assert!(has_edge(&b, outer, helper));
+        assert_eq!(edges_between(&b, outer, helper).len(), 1);
+
+        // Both calls to `helper()` inside the closure (including inside `inner_in_closure`)
+        // preserve R14 InsideClosure semantics (Rule 0.1 wins over UnsupportedBindingForm).
+        let u_helper = unresolved_for(&b, "helper");
+        assert_eq!(u_helper.len(), 2);
+        assert!(
+            u_helper
+                .iter()
+                .all(|u| u.reason == UnresolvedReason::InsideClosure)
+        );
+        assert!(
+            u_helper
+                .iter()
+                .any(|u| u.caller_id.fn_name == "inner_in_closure" && u.call_site_start_line == 6)
+        );
+        assert!(
+            u_helper
+                .iter()
+                .any(|u| u.caller_id.fn_name == "outer" && u.call_site_start_line == 9)
+        );
+
+        // Direct call to `inner_in_closure()` inside the closure is also InsideClosure.
+        let u_inner = unresolved_for(&b, "inner_in_closure");
+        assert_eq!(u_inner.len(), 1);
+        assert_eq!(u_inner[0].reason, UnresolvedReason::InsideClosure);
     }
 }
