@@ -1,0 +1,56 @@
+[package]
+name = "changelens"
+version = "0.1.0"
+edition = "2024"
+
+# -----------------------------------------------------------------------------
+# Dependencies — Phase 1 only
+# -----------------------------------------------------------------------------
+
+[dependencies]
+
+# git2: Rust bindings to libgit2. Used to open a repository, walk commits,
+# and produce diffs between two refs. On Windows/MSVC it bundles libgit2
+# as a static library via the bundled feature, so no separate C install
+# is required. If you ever switch to the GNU toolchain you can remove
+# the feature and link against a system libgit2.
+git2 = { version = "0.19", features = ["vendored-openssl"] }
+
+# tree-sitter: The core parsing library. It drives the incremental,
+# error-tolerant parser but does not contain any grammar by itself.
+tree-sitter = "0.23"
+
+# tree-sitter-rust: The Rust grammar for tree-sitter. Provides the
+# language() function we pass to tree-sitter's Parser. Phase 1 supports
+# Rust files only; additional grammars (JS, Python, …) can be added later.
+tree-sitter-rust = "0.23"
+
+# clap with the "derive" feature: lets us define CLI arguments as a
+# plain Rust struct annotated with #[derive(Parser)]. The derive feature
+# generates all the parsing and help-text boilerplate automatically.
+clap = { version = "4", features = ["derive"] }
+
+# anyhow: Ergonomic error handling for applications (not libraries).
+# Lets us write `?` on any std::error::Error implementor and attach
+# human-readable context with .context("…"). Keeps error propagation
+# concise throughout the codebase.
+anyhow = "1"
+
+# petgraph: Directed graph library used by Phase 2 to build the function
+# dependency graph.  default-features = false excludes the serde feature.
+petgraph = { version = "0.6", default-features = false, features = ["graphmap"] }
+
+[dev-dependencies]
+# tempfile: creates temporary directories for integration tests that need a
+# real Git repository.  Used only during testing; not compiled into the binary.
+tempfile = "3"
+
+# -----------------------------------------------------------------------------
+# Windows / MSVC build notes
+# -----------------------------------------------------------------------------
+# tree-sitter-rust compiles a small C grammar file (parser.c) via the
+# cc crate. On Windows this requires a C compiler on PATH:
+#   - MSVC toolchain: install "Desktop development with C++" in Visual Studio.
+#   - GNU toolchain:  install mingw-w64 and ensure gcc is on PATH.
+# If you use `rustup` with the x86_64-pc-windows-msvc target (the default
+# on Windows), the MSVC build tools satisfy this requirement automatically.

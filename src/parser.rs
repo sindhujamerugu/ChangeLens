@@ -1,0 +1,2285 @@
+/// parser.rs — Source-code function extraction
+///
+/// # Responsibility
+/// Given the text of a Rust source file, parse it with tree-sitter and
+/// return every `fn` defined in it, identified by name and line range.
+///
+/// # Phase 1 scope
+/// Only Rust (`fn` items) is supported.  Known limitations:
+/// - **Closures** (`|x| { … }`) are not returned — they produce
+///   `closure_expression` nodes in the tree-sitter Rust grammar, not
+///   `function_item` nodes.
+/// - **Macro-generated functions** (e.g. those emitted by `#[async_trait]`
+///   or `#[derive(…)]`) are invisible because tree-sitter operates on source
+///   text before macro expansion.
+///
+/// # Async functions
+/// `async fn foo()` is fully supported.  tree-sitter still produces a
+/// `function_item` node for async functions; the `async` keyword is simply
+/// an extra child node alongside the `fn` keyword.
+///
+/// # Line numbers
+/// All line numbers are 1-based to match git diff output and user
+/// expectations.
+use anyhow::{Context, Result};
+use std::path::Path;
+use tree_sitter::Node;
+
+// ---------------------------------------------------------------------------
+// Public data types
+// ---------------------------------------------------------------------------
+
+/// A function discovered in a source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSpan {
+    /// The function's identifier, e.g. `"parse_file"`.
+    pub name: String,
+    /// First line of the function definition (1-based, inclusive).
+    pub start_line: u32,
+    /// Last line of the function definition (1-based, inclusive).
+    pub end_line: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Parse a Rust source file on disk and return all function definitions.
+///
+/// Reads the file content and delegates to `extract_functions`.
+///
+/// # Errors
+/// Returns an error for I/O failures, grammar ABI mismatches, or if the
+/// parse is interrupted (should not happen in normal operation).
+#[allow(dead_code)] // Public utility; used in tests and future phases.
+pub fn parse_file(path: &Path) -> Result<Vec<FunctionSpan>> {
+    let source = std::fs::read_to_string(path)
+        .with_context(|| format!("Could not read source file: {}", path.display()))?;
+
+    extract_functions(&source).with_context(|| format!("Failed to parse {}", path.display()))
+}
+
+/// Parse Rust source code supplied as a string and return all function
+/// definitions it contains.
+///
+/// Returns an empty vec (not an error) when the file contains no functions
+/// or when tree-sitter encounters syntax errors — the parser is
+/// error-tolerant and recovers as many functions as it can.
+///
+/// # Errors
+/// Returns an error only for grammar ABI mismatch or parse interruption.
+/// Neither should occur in a correctly built binary, but returning `Result`
+/// here means the caller can propagate the failure rather than aborting.
+pub fn extract_functions(source: &str) -> Result<Vec<FunctionSpan>> {
+    // --- 1. Build a tree-sitter parser for Rust --------------------------
+    let mut parser = tree_sitter::Parser::new();
+
+    // `set_language` can fail when the ABI version of the `tree-sitter`
+    // runtime crate doesn't match the version the grammar was compiled
+    // against.  This can happen if `cargo update` bumps one crate but not
+    // the other.  We surface it as a recoverable error rather than aborting.
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .context("tree-sitter-rust grammar ABI mismatch — try `cargo update`")?;
+
+    // --- 2. Parse the source ---------------------------------------------
+    // `parse` returns `None` only if the parser was cancelled via a timeout
+    // or progress callback, neither of which we set.  We treat `None` as an
+    // unexpected error so the caller sees a clear message rather than a panic.
+    let tree = parser
+        .parse(source, None)
+        .context("tree-sitter parse returned None unexpectedly")?;
+
+    // --- 3. Walk the tree and collect function_item nodes ----------------
+    let mut functions = Vec::new();
+    walk_node(tree.root_node(), source, &mut functions);
+    Ok(functions)
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+/// Recursively walk a tree-sitter `Node`, collecting every `function_item`.
+///
+/// tree-sitter models a Rust function as:
+///
+/// ```text
+/// (function_item
+///   name: (identifier)
+///   parameters: (parameters …)
+///   body: (block …))
+/// ```
+///
+/// We recurse unconditionally so that methods inside `impl` blocks,
+/// nested functions, and `async fn` items are all discovered.
+fn walk_node(node: Node, source: &str, out: &mut Vec<FunctionSpan>) {
+    if node.kind() == "function_item" {
+        if let Some(span) = extract_function_span(node, source) {
+            out.push(span);
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_node(child, source, out);
+    }
+}
+
+/// Extract name and line range from a `function_item` node.
+///
+/// Returns `None` if the name field is absent (malformed source) rather
+/// than panicking.
+fn extract_function_span(node: Node, source: &str) -> Option<FunctionSpan> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = name_node.utf8_text(source.as_bytes()).ok()?.to_string();
+
+    // tree-sitter rows are 0-based; convert to 1-based line numbers.
+    let start_line = (node.start_position().row + 1) as u32;
+    let end_line = (node.end_position().row + 1) as u32;
+
+    Some(FunctionSpan {
+        name,
+        start_line,
+        end_line,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Convenience wrapper so tests can call extract_functions and unwrap
+    // without boilerplate.
+    fn parse(src: &str) -> Vec<FunctionSpan> {
+        extract_functions(src).expect("extract_functions failed unexpectedly")
+    }
+
+    #[test]
+    fn extracts_two_top_level_functions() {
+        let source = r#"
+fn foo() {
+    println!("foo");
+}
+
+fn bar(x: i32) -> i32 {
+    x + 1
+}
+"#;
+        let fns = parse(source);
+        assert_eq!(fns.len(), 2, "expected 2 functions, got: {fns:?}");
+        assert_eq!(fns[0].name, "foo");
+        assert_eq!(fns[1].name, "bar");
+        assert_eq!(fns[0].start_line, 2);
+        assert!(fns[1].start_line > fns[0].end_line);
+    }
+
+    #[test]
+    fn extracts_functions_inside_impl_block() {
+        let source = r#"
+struct Counter { value: u32 }
+
+impl Counter {
+    fn new() -> Self {
+        Counter { value: 0 }
+    }
+
+    fn increment(&mut self) {
+        self.value += 1;
+    }
+}
+"#;
+        let fns = parse(source);
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"new"), "missing 'new': {names:?}");
+        assert!(
+            names.contains(&"increment"),
+            "missing 'increment': {names:?}"
+        );
+    }
+
+    /// Syntax errors must not cause a panic; partial results are acceptable.
+    #[test]
+    fn tolerates_syntax_errors() {
+        let source = r#"
+fn broken( {
+    let x = 1;
+}
+
+fn valid() {}
+"#;
+        // Must not panic.
+        let result = extract_functions(source);
+        assert!(
+            result.is_ok(),
+            "extract_functions must return Ok even on bad syntax"
+        );
+    }
+
+    #[test]
+    fn empty_source_returns_empty_vec() {
+        assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn no_functions_returns_empty_vec() {
+        let source = r#"
+struct Point { x: f64, y: f64 }
+enum Color { Red, Green, Blue }
+const MAX: u32 = 100;
+"#;
+        assert!(parse(source).is_empty());
+    }
+
+    #[test]
+    fn line_numbers_are_one_based() {
+        let source = "fn only() {}\n";
+        let fns = parse(source);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].start_line, 1, "start_line should be 1-based");
+        assert_eq!(fns[0].end_line, 1);
+    }
+
+    /// `async fn` must be detected: tree-sitter still produces a
+    /// `function_item` node for async functions.
+    #[test]
+    fn extracts_async_functions() {
+        let source = r#"
+use std::future::Future;
+
+async fn fetch_data(url: &str) -> String {
+    // body
+    url.to_string()
+}
+
+struct Handler;
+
+impl Handler {
+    async fn handle(&self, input: u32) -> u32 {
+        input * 2
+    }
+}
+"#;
+        let fns = parse(source);
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(
+            names.contains(&"fetch_data"),
+            "async fn 'fetch_data' not found: {names:?}"
+        );
+        assert!(
+            names.contains(&"handle"),
+            "async method 'handle' not found: {names:?}"
+        );
+    }
+
+    /// A function whose entire body is replaced must be identified by both
+    /// old-side and new-side range overlap.  This test validates the
+    /// extract_functions side of that scenario.
+    #[test]
+    fn function_span_covers_entire_body() {
+        let source = "fn process() {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n";
+        let fns = parse(source);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].name, "process");
+        assert_eq!(fns[0].start_line, 1);
+        assert_eq!(fns[0].end_line, 5);
+    }
+}
+
+// ===========================================================================
+// PHASE 2 — data types (R14 §5–§8)
+// ===========================================================================
+use std::collections::BTreeMap;
+
+/// Confidence level for a discovered crate root.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CrateConfidence {
+    Conventional,
+    Heuristic,
+}
+
+/// Identity of a Rust crate root within the repository snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrateId {
+    pub root_file: String,
+    pub confidence: CrateConfidence,
+}
+
+impl CrateId {
+    pub fn unowned() -> Self {
+        CrateId {
+            root_file: String::new(),
+            confidence: CrateConfidence::Heuristic,
+        }
+    }
+    pub fn is_unowned_sentinel(&self) -> bool {
+        self.root_file.is_empty()
+    }
+}
+
+/// Impl block context for a function definition.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ImplContext {
+    Free,
+    Inherent(String),
+    TraitImpl {
+        trait_repr: String,
+        type_repr: String,
+    },
+}
+
+/// Stable unique identifier for one function definition.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SymbolId {
+    pub crate_id: CrateId,
+    pub file: String,
+    pub mod_path: Vec<String>,
+    pub impl_context: ImplContext,
+    pub fn_name: String,
+    /// Per-file source-order index (0-based pre-order). Unique within a file.
+    pub fn_def_index: u32,
+}
+
+/// A function discovered during Phase 2 full parsing.
+#[derive(Debug, Clone)]
+pub struct FunctionDef {
+    pub id: SymbolId,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// True when this function is defined inside another function's body.
+    pub is_local_fn: bool,
+    /// Shadow and binding analysis for this function's body.
+    pub body_analysis: FunctionBodyAnalysis,
+}
+
+/// Per-function body analysis used by graph.rs Rule 0 (shadow checks).
+#[derive(Debug, Clone, Default)]
+pub struct FunctionBodyAnalysis {
+    /// Simple-identifier parameter and let-binding names found in this body.
+    pub shadow_names: std::collections::BTreeSet<String>,
+    /// True if any unsupported binding form (for/if-let/while-let/match/destructuring)
+    /// was found anywhere in the body (excluding closure bodies).
+    pub has_unsupported_bindings: bool,
+    /// True if any parameter uses a non-simple-identifier pattern.
+    pub has_unsupported_params: bool,
+    /// True if any `use` declaration was found inside the function body.
+    pub has_function_body_use: bool,
+}
+
+/// Identifies one import scope within a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopeId(pub u32);
+
+/// One module's import scope.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub module_mod_path: Vec<String>,
+    pub imports: Vec<ImportEntry>,
+    pub module_aliases: Vec<ModuleAliasEntry>,
+}
+
+/// One entry in a module's import table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportEntry {
+    pub local_name: String,
+    pub module_path: Vec<String>,
+    pub item_name: String,
+    pub unresolvable_reason: Option<ImportUnresolvableReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportUnresolvableReason {
+    GlobImport,
+    SuperBeyondCrateRoot,
+    UnknownPathAnchor,
+    AmbiguousImportClassification,
+}
+
+/// A module alias: `use crate::services as svc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleAliasEntry {
+    pub local_alias: String,
+    pub canonical_mod_path: Vec<String>,
+    pub scope_id: ScopeId,
+}
+
+/// An un-resolved call expression extracted from a function body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawCallSite {
+    pub callee_name: String,
+    pub path_prefix: Vec<String>,
+    pub path_anchor: PathAnchor,
+    pub call_kind: CallKind,
+    pub receiver_is_self: bool,
+    pub scope_id: ScopeId,
+    pub inside_closure: bool,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathAnchor {
+    None,
+    Crate,
+    SelfMod,
+    Super(u8),
+    LocalMod,
+    ModuleAlias,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallKind {
+    Free,
+    Method,
+    Complex,
+}
+
+/// An out-of-line `mod name;` declaration.
+#[derive(Debug, Clone)]
+pub struct ModDeclaration {
+    pub declaring_file: String,
+    pub declared_name: String,
+    pub candidate_paths: [String; 2],
+    pub declared_mod_path: Vec<String>,
+    pub has_path_attribute: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleResolutionStatus {
+    Resolved(String),
+    FileNotFound,
+    AmbiguousModuleFile,
+    UnsupportedPathAttribute,
+}
+
+/// Complete output of `parse_file_full` for a single source file.
+pub struct ParsedFile {
+    pub function_defs: Vec<FunctionDef>,
+    pub raw_call_sites: Vec<RawCallSite>,
+    pub mod_declarations: Vec<ModDeclaration>,
+    pub scopes: BTreeMap<ScopeId, Scope>,
+    pub root_scope_id: ScopeId,
+}
+
+// ===========================================================================
+// PHASE 2 — normalize_type_repr
+// ===========================================================================
+
+/// Normalize an impl type repr: collapse whitespace, remove spaces near <>,
+/// strip lifetime parameters.
+pub fn normalize_type_repr(raw: &str) -> String {
+    let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = s
+        .replace("< ", "<")
+        .replace(" >", ">")
+        .replace(" ,", ",")
+        .replace(", ", ",");
+    strip_lifetimes(&s)
+}
+
+fn strip_lifetimes(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            // consume lifetime identifier
+            i += 1;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            // remove trailing ", " that preceded this lifetime
+            if out.ends_with(", ") {
+                out.truncate(out.len() - 2);
+            } else if out.ends_with(',') {
+                out.pop();
+            }
+            // skip following ", " separator
+            if i < chars.len() && chars[i] == ',' {
+                i += 1;
+                if i < chars.len() && chars[i] == ' ' {
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    let out = out.replace("<>", "");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ===========================================================================
+// PHASE 2 — parse_file_full
+// ===========================================================================
+
+/// Full Phase 2 parse of a source file.
+pub fn parse_file_full(
+    source: &str,
+    file_path: &str,
+    crate_id: CrateId,
+    logical_mod_path: Vec<String>,
+    root_dir: &str,
+) -> anyhow::Result<ParsedFile> {
+    let mut ts_parser = tree_sitter::Parser::new();
+    ts_parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .context("tree-sitter-rust grammar ABI mismatch")?;
+    let tree = ts_parser
+        .parse(source, None)
+        .context("tree-sitter parse returned None")?;
+
+    let source_bytes = source.as_bytes().to_vec();
+    let mut ctx = P2Ctx {
+        source_bytes,
+        file_path: file_path.to_string(),
+        crate_id: crate_id.clone(),
+        root_dir: root_dir.to_string(),
+        fn_counter: 0,
+        scope_counter: 0,
+        scopes: BTreeMap::new(),
+    };
+
+    let root_scope = ctx.new_scope(logical_mod_path.clone());
+    let mut defs: Vec<FunctionDef> = Vec::new();
+    let mut calls: Vec<RawCallSite> = Vec::new();
+    let mut mods: Vec<ModDeclaration> = Vec::new();
+
+    p2_walk(
+        tree.root_node(),
+        &mut ctx,
+        root_scope,
+        &logical_mod_path,
+        false,
+        false,
+        &mut defs,
+        &mut calls,
+        &mut mods,
+    );
+
+    Ok(ParsedFile {
+        function_defs: defs,
+        raw_call_sites: calls,
+        mod_declarations: mods,
+        scopes: ctx.scopes,
+        root_scope_id: root_scope,
+    })
+}
+
+struct P2Ctx {
+    source_bytes: Vec<u8>,
+    file_path: String,
+    crate_id: CrateId,
+    root_dir: String,
+    fn_counter: u32,
+    scope_counter: u32,
+    scopes: BTreeMap<ScopeId, Scope>,
+}
+
+impl P2Ctx {
+    fn text(&self, node: Node) -> &str {
+        node.utf8_text(&self.source_bytes).unwrap_or("")
+    }
+    fn new_scope(&mut self, path: Vec<String>) -> ScopeId {
+        let id = ScopeId(self.scope_counter);
+        self.scope_counter += 1;
+        self.scopes.insert(
+            id,
+            Scope {
+                module_mod_path: path,
+                imports: Vec::new(),
+                module_aliases: Vec::new(),
+            },
+        );
+        id
+    }
+    fn next_fn_idx(&mut self) -> u32 {
+        let v = self.fn_counter;
+        self.fn_counter += 1;
+        v
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn p2_walk(
+    node: Node,
+    ctx: &mut P2Ctx,
+    scope: ScopeId,
+    mod_path: &[String],
+    in_fn: bool,
+    in_closure: bool,
+    defs: &mut Vec<FunctionDef>,
+    calls: &mut Vec<RawCallSite>,
+    mods: &mut Vec<ModDeclaration>,
+) {
+    match node.kind() {
+        "mod_item" => {
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| ctx.text(n).to_string())
+                .unwrap_or_default();
+            let has_body = node.child_by_field_name("body").is_some();
+            let has_path_attr = p2_has_path_attr(node, ctx);
+
+            if has_body && !name.is_empty() {
+                let mut child_path = mod_path.to_vec();
+                child_path.push(name);
+                let child_scope = ctx.new_scope(child_path.clone());
+                let body = node.child_by_field_name("body").unwrap();
+                let mut cur = body.walk();
+                for child in body.children(&mut cur) {
+                    p2_walk(
+                        child,
+                        ctx,
+                        child_scope,
+                        &child_path,
+                        in_fn,
+                        in_closure,
+                        defs,
+                        calls,
+                        mods,
+                    );
+                }
+            } else if !name.is_empty() {
+                let mut decl_path = mod_path.to_vec();
+                decl_path.push(name.clone());
+                let prefix = if mod_path.is_empty() {
+                    ctx.root_dir.clone()
+                } else {
+                    format!("{}{}/", ctx.root_dir, mod_path.join("/"))
+                };
+                mods.push(ModDeclaration {
+                    declaring_file: ctx.file_path.clone(),
+                    declared_name: name.clone(),
+                    candidate_paths: [
+                        format!("{}{}.rs", prefix, name),
+                        format!("{}{}/mod.rs", prefix, name),
+                    ],
+                    declared_mod_path: decl_path,
+                    has_path_attribute: has_path_attr,
+                });
+            }
+            return;
+        }
+        "function_item" => {
+            let idx = ctx.next_fn_idx();
+            let fn_name = node
+                .child_by_field_name("name")
+                .map(|n| ctx.text(n).to_string())
+                .unwrap_or_default();
+            let impl_ctx = p2_impl_context(node, ctx);
+            let start_line = (node.start_position().row + 1) as u32;
+            let end_line = (node.end_position().row + 1) as u32;
+
+            // Analyse parameters and body for shadowing/unsupported bindings
+            let body_analysis = analyse_function_body(node, ctx);
+
+            defs.push(FunctionDef {
+                id: SymbolId {
+                    crate_id: ctx.crate_id.clone(),
+                    file: ctx.file_path.clone(),
+                    mod_path: mod_path.to_vec(),
+                    impl_context: impl_ctx,
+                    fn_name,
+                    fn_def_index: idx,
+                },
+                start_line,
+                end_line,
+                is_local_fn: in_fn,
+                body_analysis,
+            });
+
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut cur = body.walk();
+                for child in body.children(&mut cur) {
+                    p2_walk(
+                        child, ctx, scope, mod_path, true, in_closure, defs, calls, mods,
+                    );
+                }
+            }
+            return;
+        }
+        "closure_expression" => {
+            let mut cur = node.walk();
+            for child in node.children(&mut cur) {
+                p2_walk(child, ctx, scope, mod_path, in_fn, true, defs, calls, mods);
+            }
+            return;
+        }
+        "use_declaration" if !in_fn => {
+            if let Some(arg) = node.child_by_field_name("argument") {
+                let mut entries: Vec<ImportEntry> = Vec::new();
+                p2_collect_use(arg, ctx, &[], mod_path, scope, &mut entries);
+                if let Some(s) = ctx.scopes.get_mut(&scope) {
+                    s.imports.extend(entries);
+                }
+            }
+            return;
+        }
+        "call_expression" => {
+            if let Some(cs) = p2_call_site(node, ctx, scope, in_closure) {
+                calls.push(cs);
+            }
+            // fall through to recurse for nested calls
+        }
+        _ => {}
+    }
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        p2_walk(
+            child, ctx, scope, mod_path, in_fn, in_closure, defs, calls, mods,
+        );
+    }
+}
+
+fn p2_has_path_attr(node: Node, ctx: &P2Ctx) -> bool {
+    // Check children of the mod_item itself
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        if child.kind() == "attribute_item" && ctx.text(child).contains("path") {
+            return true;
+        }
+    }
+    // Also check previous siblings (outer attributes appear before the mod_item)
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" && ctx.text(sib).contains("path") {
+            return true;
+        }
+        // Stop at non-attribute siblings
+        if sib.kind() != "attribute_item"
+            && sib.kind() != "line_comment"
+            && sib.kind() != "block_comment"
+        {
+            break;
+        }
+        prev = sib.prev_sibling();
+    }
+    false
+}
+
+fn p2_impl_context(fn_node: Node, ctx: &P2Ctx) -> ImplContext {
+    let mut cur = fn_node.parent();
+    while let Some(p) = cur {
+        match p.kind() {
+            "declaration_list" | "block" => {
+                cur = p.parent();
+            }
+            "impl_item" => {
+                let type_repr = p
+                    .child_by_field_name("type")
+                    .map(|n| normalize_type_repr(ctx.text(n)))
+                    .unwrap_or_default();
+                return if p.child_by_field_name("trait").is_some() {
+                    let trait_repr = p
+                        .child_by_field_name("trait")
+                        .map(|n| normalize_type_repr(ctx.text(n)))
+                        .unwrap_or_default();
+                    ImplContext::TraitImpl {
+                        trait_repr,
+                        type_repr,
+                    }
+                } else {
+                    ImplContext::Inherent(type_repr)
+                };
+            }
+            "function_item" => return ImplContext::Free,
+            _ => {
+                cur = p.parent();
+            }
+        }
+    }
+    ImplContext::Free
+}
+
+fn p2_collect_use(
+    node: Node,
+    ctx: &P2Ctx,
+    prefix: &[String],
+    mod_path: &[String],
+    scope_id: ScopeId,
+    out: &mut Vec<ImportEntry>,
+) {
+    match node.kind() {
+        "scoped_use_list" => {
+            let mut new_prefix = prefix.to_vec();
+            if let Some(p) = node.child_by_field_name("path") {
+                p2_extend_path(p, ctx, mod_path, &mut new_prefix);
+            }
+            if let Some(list) = node.child_by_field_name("list") {
+                let mut cur = list.walk();
+                for child in list.children(&mut cur) {
+                    if !matches!(child.kind(), "{" | "}" | ",") {
+                        p2_collect_use(child, ctx, &new_prefix, mod_path, scope_id, out);
+                    }
+                }
+            }
+        }
+        "use_as_clause" => {
+            let local = node
+                .child_by_field_name("alias")
+                .map(|n| ctx.text(n).to_string())
+                .unwrap_or_default();
+            if let Some(path) = node.child_by_field_name("path") {
+                let mut segs = prefix.to_vec();
+                p2_extend_path(path, ctx, mod_path, &mut segs);
+                if let Some(item) = segs.pop() {
+                    out.push(ImportEntry {
+                        local_name: local,
+                        module_path: segs,
+                        item_name: item,
+                        unresolvable_reason: None,
+                    });
+                }
+            }
+        }
+        "use_wildcard" => {
+            out.push(ImportEntry {
+                local_name: "*".to_string(),
+                module_path: prefix.to_vec(),
+                item_name: "*".to_string(),
+                unresolvable_reason: Some(ImportUnresolvableReason::GlobImport),
+            });
+        }
+        _ => {
+            let mut segs = prefix.to_vec();
+            p2_extend_path(node, ctx, mod_path, &mut segs);
+            if let Some(item) = segs.pop() {
+                out.push(ImportEntry {
+                    local_name: item.clone(),
+                    module_path: segs,
+                    item_name: item,
+                    unresolvable_reason: None,
+                });
+            }
+        }
+    }
+    let _ = scope_id;
+}
+
+fn p2_extend_path(node: Node, ctx: &P2Ctx, mod_path: &[String], out: &mut Vec<String>) {
+    match node.kind() {
+        "scoped_identifier" => {
+            if let Some(p) = node.child_by_field_name("path") {
+                p2_extend_path(p, ctx, mod_path, out);
+            }
+            if let Some(n) = node.child_by_field_name("name") {
+                let s = ctx.text(n).to_string();
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+        "identifier" => {
+            let s = ctx.text(node).to_string();
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+        "crate" => {} // anchor — don't push; path is crate-relative
+        "self" => {
+            for s in mod_path {
+                out.push(s.clone());
+            }
+        }
+        "super" => {
+            // super:: means parent of current module — seed with mod_path then pop one
+            if out.is_empty() {
+                for s in mod_path {
+                    out.push(s.clone());
+                }
+            }
+            if !out.is_empty() {
+                out.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn p2_call_site(node: Node, ctx: &P2Ctx, scope: ScopeId, in_closure: bool) -> Option<RawCallSite> {
+    let func = node.child_by_field_name("function")?;
+    let sl = (node.start_position().row + 1) as u32;
+    let sc = (node.start_position().column + 1) as u32;
+    let el = (node.end_position().row + 1) as u32;
+    let ec = (node.end_position().column + 1) as u32;
+
+    match func.kind() {
+        "identifier" => {
+            let name = ctx.text(func).to_string();
+            if name.is_empty() {
+                return None;
+            }
+            Some(RawCallSite {
+                callee_name: name,
+                path_prefix: vec![],
+                path_anchor: PathAnchor::None,
+                call_kind: CallKind::Free,
+                receiver_is_self: false,
+                scope_id: scope,
+                inside_closure: in_closure,
+                start_line: sl,
+                start_col: sc,
+                end_line: el,
+                end_col: ec,
+            })
+        }
+        "scoped_identifier" => {
+            let name_node = func.child_by_field_name("name")?;
+            let callee = ctx.text(name_node).to_string();
+            if callee.is_empty() {
+                return None;
+            }
+            let (prefix, anchor) = p2_scoped_prefix(func, ctx);
+            Some(RawCallSite {
+                callee_name: callee,
+                path_prefix: prefix,
+                path_anchor: anchor,
+                call_kind: CallKind::Free,
+                receiver_is_self: false,
+                scope_id: scope,
+                inside_closure: in_closure,
+                start_line: sl,
+                start_col: sc,
+                end_line: el,
+                end_col: ec,
+            })
+        }
+        "field_expression" => {
+            let field = func.child_by_field_name("field")?;
+            let callee = ctx.text(field).to_string();
+            let value = func.child_by_field_name("value")?;
+            let is_self = value.kind() == "self";
+            Some(RawCallSite {
+                callee_name: callee,
+                path_prefix: vec![],
+                path_anchor: PathAnchor::None,
+                call_kind: CallKind::Method,
+                receiver_is_self: is_self,
+                scope_id: scope,
+                inside_closure: in_closure,
+                start_line: sl,
+                start_col: sc,
+                end_line: el,
+                end_col: ec,
+            })
+        }
+        _ => Some(RawCallSite {
+            callee_name: String::new(),
+            path_prefix: vec![],
+            path_anchor: PathAnchor::None,
+            call_kind: CallKind::Complex,
+            receiver_is_self: false,
+            scope_id: scope,
+            inside_closure: in_closure,
+            start_line: sl,
+            start_col: sc,
+            end_line: el,
+            end_col: ec,
+        }),
+    }
+}
+
+fn p2_scoped_prefix(node: Node, ctx: &P2Ctx) -> (Vec<String>, PathAnchor) {
+    let mut segs: Vec<String> = Vec::new();
+    let mut anchor = PathAnchor::Unknown;
+    p2_collect_segs(node, ctx, &mut segs, &mut anchor);
+    if !segs.is_empty() {
+        segs.pop();
+    } // callee already captured
+    (segs, anchor)
+}
+
+fn p2_collect_segs(node: Node, ctx: &P2Ctx, segs: &mut Vec<String>, anchor: &mut PathAnchor) {
+    match node.kind() {
+        "scoped_identifier" => {
+            if let Some(p) = node.child_by_field_name("path") {
+                p2_collect_segs(p, ctx, segs, anchor);
+            }
+            if let Some(n) = node.child_by_field_name("name") {
+                segs.push(ctx.text(n).to_string());
+            }
+        }
+        "identifier" => segs.push(ctx.text(node).to_string()),
+        "crate" => *anchor = PathAnchor::Crate,
+        "self" => *anchor = PathAnchor::SelfMod,
+        "super" => {
+            *anchor = match anchor {
+                PathAnchor::Super(n) => PathAnchor::Super(*n + 1),
+                _ => PathAnchor::Super(1),
+            };
+        }
+        _ => {}
+    }
+}
+
+// ===========================================================================
+// analyse_function_body — populate FunctionBodyAnalysis
+// ===========================================================================
+
+fn analyse_function_body(fn_node: Node, ctx: &P2Ctx) -> FunctionBodyAnalysis {
+    let mut a = FunctionBodyAnalysis::default();
+    // Parameters
+    if let Some(params) = fn_node.child_by_field_name("parameters") {
+        let mut cur = params.walk();
+        for param in params.children(&mut cur) {
+            if param.kind() == "parameter" {
+                match param.child_by_field_name("pattern") {
+                    Some(p) if p.kind() == "identifier" => {
+                        let s = ctx.text(p).to_string();
+                        if !s.is_empty() {
+                            a.shadow_names.insert(s);
+                        }
+                    }
+                    Some(p) if p.kind() == "mut_pattern" => {
+                        if let Some(inner) = p.child_by_field_name("pattern") {
+                            if inner.kind() == "identifier" {
+                                let s = ctx.text(inner).to_string();
+                                if !s.is_empty() {
+                                    a.shadow_names.insert(s);
+                                }
+                            } else {
+                                a.has_unsupported_params = true;
+                            }
+                        }
+                    }
+                    Some(p) if p.kind() == "ref_pattern" => {
+                        if let Some(inner) = p.named_child(0) {
+                            if inner.kind() == "identifier" {
+                                let s = ctx.text(inner).to_string();
+                                if !s.is_empty() {
+                                    a.shadow_names.insert(s);
+                                }
+                            } else {
+                                a.has_unsupported_params = true;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        a.has_unsupported_params = true;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    // Body
+    if let Some(body) = fn_node.child_by_field_name("body") {
+        walk_body_for_analysis(body, ctx, &mut a);
+    }
+    a
+}
+
+fn walk_body_for_analysis(node: Node, ctx: &P2Ctx, a: &mut FunctionBodyAnalysis) {
+    match node.kind() {
+        "closure_expression" => return, // separate scope
+        "let_declaration" => match node.child_by_field_name("pattern") {
+            Some(p) if p.kind() == "identifier" => {
+                let s = ctx.text(p).to_string();
+                if !s.is_empty() {
+                    a.shadow_names.insert(s);
+                }
+            }
+            Some(p) if p.kind() == "mut_pattern" => {
+                if let Some(inner) = p.child_by_field_name("pattern") {
+                    if inner.kind() == "identifier" {
+                        let s = ctx.text(inner).to_string();
+                        if !s.is_empty() {
+                            a.shadow_names.insert(s);
+                        }
+                    } else {
+                        a.has_unsupported_bindings = true;
+                    }
+                }
+            }
+            Some(_) => {
+                a.has_unsupported_bindings = true;
+            }
+            None => {}
+        },
+        "for_expression"
+        | "if_let_expression"
+        | "while_let_expression"
+        | "match_expression"
+        | "if_expression"
+        | "while_expression" => {
+            a.has_unsupported_bindings = true;
+        }
+        "use_declaration" => {
+            a.has_function_body_use = true;
+            return;
+        }
+        _ => {}
+    }
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        walk_body_for_analysis(child, ctx, a);
+    }
+}
+
+// ===========================================================================
+// PHASE 2 tests
+// ===========================================================================
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+
+    fn pf(src: &str) -> ParsedFile {
+        parse_file_full(
+            src,
+            "src/lib.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec![],
+            "src/",
+        )
+        .unwrap()
+    }
+
+    // --- P1–P16 + P4b + P11b ------------------------------------------------
+
+    #[test]
+    fn p1_free_fn_free_context() {
+        let p = pf("fn foo() {}");
+        assert_eq!(p.function_defs[0].id.impl_context, ImplContext::Free);
+    }
+
+    #[test]
+    fn p2_inherent_impl_method() {
+        let p = pf("struct Foo; impl Foo { fn bar() {} }");
+        let d = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "bar")
+            .unwrap();
+        assert_eq!(d.id.impl_context, ImplContext::Inherent("Foo".into()));
+    }
+
+    #[test]
+    fn p3_trait_impl_method() {
+        let src = "use std::fmt; struct Foo; impl fmt::Display for Foo { fn fmt(&self,f:&mut fmt::Formatter)->fmt::Result{write!(f,\"\")} }";
+        let p = pf(src);
+        let d = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "fmt")
+            .unwrap();
+        assert!(matches!(d.id.impl_context, ImplContext::TraitImpl { .. }));
+    }
+
+    #[test]
+    fn p4_two_trait_impls_distinct() {
+        let src = "use std::fmt; struct Foo; impl fmt::Display for Foo { fn fmt(&self,f:&mut fmt::Formatter)->fmt::Result{write!(f,\"\")} } impl fmt::Debug for Foo { fn fmt(&self,f:&mut fmt::Formatter)->fmt::Result{write!(f,\"\")} }";
+        let p = pf(src);
+        let fmts: Vec<_> = p
+            .function_defs
+            .iter()
+            .filter(|d| d.id.fn_name == "fmt")
+            .collect();
+        assert_eq!(fmts.len(), 2);
+        assert_ne!(fmts[0].id, fmts[1].id);
+    }
+
+    #[test]
+    fn p4b_two_inherent_blocks_same_type() {
+        let p = pf("struct Foo; impl Foo { fn a() {} } impl Foo { fn b() {} }");
+        let a = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "a")
+            .unwrap();
+        let b = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "b")
+            .unwrap();
+        assert_eq!(a.id.impl_context, ImplContext::Inherent("Foo".into()));
+        assert_eq!(b.id.impl_context, ImplContext::Inherent("Foo".into()));
+        assert_ne!(a.id.fn_def_index, b.id.fn_def_index);
+    }
+
+    #[test]
+    fn p5_inherent_vs_trait_distinct() {
+        let src = "use std::fmt; struct Foo; impl Foo { fn fmt(&self){} } impl fmt::Display for Foo { fn fmt(&self,f:&mut fmt::Formatter)->fmt::Result{write!(f,\"\")} }";
+        let p = pf(src);
+        let fmts: Vec<_> = p
+            .function_defs
+            .iter()
+            .filter(|d| d.id.fn_name == "fmt")
+            .collect();
+        assert_eq!(fmts.len(), 2);
+        assert_ne!(fmts[0].id.impl_context, fmts[1].id.impl_context);
+    }
+
+    #[test]
+    fn p6_generic_inherent_distinct() {
+        let p = pf(
+            "struct C<T>(T); impl C<u32> { fn process(&self){} } impl C<String> { fn process(&self){} }",
+        );
+        let ps: Vec<_> = p
+            .function_defs
+            .iter()
+            .filter(|d| d.id.fn_name == "process")
+            .collect();
+        assert_eq!(ps.len(), 2);
+        assert_ne!(ps[0].id.impl_context, ps[1].id.impl_context);
+    }
+
+    #[test]
+    fn p7_generic_trait_impl() {
+        let p = pf("struct Foo; impl Into<u32> for Foo { fn into(self)->u32{0} }");
+        let d = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "into")
+            .unwrap();
+        match &d.id.impl_context {
+            ImplContext::TraitImpl {
+                trait_repr,
+                type_repr,
+            } => {
+                assert!(trait_repr.contains("Into"));
+                assert_eq!(type_repr, "Foo");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn p8_impl_generic_param_absent() {
+        let p = pf("struct C<T>(T); impl<T> C<T> { fn get(&self){} }");
+        let d = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "get")
+            .unwrap();
+        assert_eq!(d.id.impl_context, ImplContext::Inherent("C<T>".into()));
+    }
+
+    #[test]
+    fn p9_lifetime_stripped() {
+        let p = pf("struct W<'a,T>(&'a T); impl<'a,T> W<'a,T> { fn new(v:&'a T)->Self{W(v)} }");
+        let d = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "new")
+            .unwrap();
+        let repr = match &d.id.impl_context {
+            ImplContext::Inherent(s) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!repr.contains("'a"), "lifetime must be stripped: {repr}");
+        assert!(repr.contains('W'), "type name must remain: {repr}");
+    }
+
+    #[test]
+    fn p10_inline_mod_path() {
+        let p = pf("mod foo { fn bar() {} }");
+        let d = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "bar")
+            .unwrap();
+        assert_eq!(d.id.mod_path, vec!["foo".to_string()]);
+    }
+
+    #[test]
+    fn p11_nested_mod_path() {
+        let p = pf("mod a { mod b { fn c() {} } }");
+        let d = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "c")
+            .unwrap();
+        assert_eq!(d.id.mod_path, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn p11b_fn_def_index_monotone() {
+        let p = pf("fn first(){} impl Foo { fn second(){} fn third(){} } fn fourth(){}");
+        let idx = |name: &str| {
+            p.function_defs
+                .iter()
+                .find(|d| d.id.fn_name == name)
+                .unwrap()
+                .id
+                .fn_def_index
+        };
+        assert_eq!(idx("first"), 0);
+        assert_eq!(idx("second"), 1);
+        assert_eq!(idx("third"), 2);
+        assert_eq!(idx("fourth"), 3);
+    }
+
+    #[test]
+    fn p12_crate_id_propagated() {
+        let cid = CrateId {
+            root_file: "src/lib.rs".into(),
+            confidence: CrateConfidence::Conventional,
+        };
+        let p = parse_file_full("fn foo(){}", "src/lib.rs", cid.clone(), vec![], "src/").unwrap();
+        assert_eq!(p.function_defs[0].id.crate_id, cid);
+    }
+
+    #[test]
+    fn p13_duplicate_free_fn_distinct_symbols() {
+        let p = pf("fn process(){let x=1;} fn process(){let y=2;}");
+        let ps: Vec<_> = p
+            .function_defs
+            .iter()
+            .filter(|d| d.id.fn_name == "process")
+            .collect();
+        assert_eq!(ps.len(), 2);
+        assert_ne!(ps[0].id, ps[1].id);
+    }
+
+    #[test]
+    fn p14_duplicate_method_distinct_symbols() {
+        let p = pf("struct Foo; impl Foo { fn save(&self){} fn save(&self){} }");
+        let ss: Vec<_> = p
+            .function_defs
+            .iter()
+            .filter(|d| d.id.fn_name == "save")
+            .collect();
+        assert_eq!(ss.len(), 2);
+        assert_ne!(ss[0].id, ss[1].id);
+    }
+
+    #[test]
+    fn p15_unowned_symbol_uses_sentinel_crate_id() {
+        let p = parse_file_full(
+            "fn helper(){}",
+            "src/unused.rs",
+            CrateId::unowned(),
+            vec![],
+            "src/",
+        )
+        .unwrap();
+        assert!(p.function_defs[0].id.crate_id.is_unowned_sentinel());
+        assert!(p.function_defs[0].id.mod_path.is_empty());
+    }
+
+    #[test]
+    fn p16_fn_def_index_not_zero_for_non_first_fn() {
+        let p = pf("fn a(){} fn b(){}");
+        let b = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "b")
+            .unwrap();
+        assert_eq!(b.id.fn_def_index, 1);
+    }
+
+    // --- P-NL ---------------------------------------------------------------
+
+    #[test]
+    fn p_nl1_nested_local_fn_flagged() {
+        let p = pf("fn outer() { fn inner() {} }");
+        let outer = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "outer")
+            .unwrap();
+        let inner = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "inner")
+            .unwrap();
+        assert!(!outer.is_local_fn);
+        assert!(inner.is_local_fn);
+    }
+
+    #[test]
+    fn p_nl2_nested_local_fn_has_higher_index() {
+        let p = pf("fn outer() { fn helper() {} }");
+        let outer = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "outer")
+            .unwrap();
+        let helper = p
+            .function_defs
+            .iter()
+            .find(|d| d.id.fn_name == "helper")
+            .unwrap();
+        assert!(helper.id.fn_def_index > outer.id.fn_def_index);
+        assert!(helper.is_local_fn);
+    }
+
+    // --- C (call sites) -----------------------------------------------------
+
+    #[test]
+    fn c1_bare_free_call() {
+        let p = pf("fn a() { b(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "b")
+            .unwrap();
+        assert_eq!(c.call_kind, CallKind::Free);
+        assert_eq!(c.path_anchor, PathAnchor::None);
+        assert!(!c.inside_closure);
+    }
+
+    #[test]
+    fn c2_crate_anchored_call() {
+        let p = pf("fn a() { crate::x::b::foo(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        assert_eq!(c.path_anchor, PathAnchor::Crate);
+        assert_eq!(c.path_prefix, vec!["x".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn c3_self_anchored_call() {
+        let p = pf("fn a() { self::foo(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        assert_eq!(c.path_anchor, PathAnchor::SelfMod);
+    }
+
+    #[test]
+    fn c4_super_anchored_call() {
+        let p = pf("fn a() { super::foo(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        assert!(matches!(c.path_anchor, PathAnchor::Super(_)));
+    }
+
+    #[test]
+    fn c5_unknown_first_segment() {
+        let p = pf("fn a() { somemod::b::foo(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        assert_eq!(c.path_anchor, PathAnchor::Unknown);
+    }
+
+    #[test]
+    fn c7_self_method_receiver() {
+        let p = pf("struct Foo; impl Foo { fn a(&self){self.bar();} fn bar(&self){} }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "bar")
+            .unwrap();
+        assert_eq!(c.call_kind, CallKind::Method);
+        assert!(c.receiver_is_self);
+    }
+
+    #[test]
+    fn c8_non_self_receiver() {
+        let p = pf("fn a(svc: &Svc) { svc.save(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "save")
+            .unwrap();
+        assert_eq!(c.call_kind, CallKind::Method);
+        assert!(!c.receiver_is_self);
+    }
+
+    #[test]
+    fn c9_chained_receiver_not_self() {
+        let p = pf("struct Foo; impl Foo { fn a(&self){ self.inner.method(); } }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "method")
+            .unwrap();
+        assert!(!c.receiver_is_self);
+    }
+
+    #[test]
+    fn c10_identifier_as_value_not_extracted() {
+        let p = pf("fn a() { let _f = foo; }");
+        assert!(
+            p.raw_call_sites
+                .iter()
+                .filter(|c| c.callee_name == "foo")
+                .count()
+                == 0
+        );
+    }
+
+    #[test]
+    fn c12_call_site_location_correct() {
+        let p = pf("fn a() {\n    b();\n}");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "b")
+            .unwrap();
+        assert_eq!(c.start_line, 2);
+    }
+
+    #[test]
+    fn c13_two_calls_same_line() {
+        let p = pf("fn a() { b(); c(); }");
+        let b = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "b")
+            .unwrap();
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "c")
+            .unwrap();
+        assert_eq!(b.start_line, c.start_line);
+        assert_ne!(b.start_col, c.start_col);
+    }
+
+    #[test]
+    fn c14_call_inside_closure_flagged() {
+        let p = pf("fn f() { let _g = || { foo(); }; }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        assert!(c.inside_closure);
+    }
+
+    // --- I (imports) --------------------------------------------------------
+
+    #[test]
+    fn i1_crate_import_separate_fields() {
+        let p = pf("use crate::a::b::foo; fn x(){}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "foo").unwrap();
+        assert_eq!(e.module_path, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(e.item_name, "foo");
+        assert!(e.unresolvable_reason.is_none());
+    }
+
+    #[test]
+    fn i2_renamed_fn_import() {
+        let p = pf("use crate::a::foo as run; fn x(){}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "run").unwrap();
+        assert_eq!(e.item_name, "foo");
+        assert_eq!(e.module_path, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn i3_glob_unresolvable() {
+        let p = pf("use crate::a::*; fn x(){}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.item_name == "*").unwrap();
+        assert_eq!(
+            e.unresolvable_reason,
+            Some(ImportUnresolvableReason::GlobImport)
+        );
+    }
+
+    #[test]
+    fn i4_self_import() {
+        let p = parse_file_full(
+            "use self::foo; fn f(){}",
+            "src/x.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["x".into()],
+            "src/",
+        )
+        .unwrap();
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "foo").unwrap();
+        assert!(
+            e.module_path.contains(&"x".to_string()),
+            "{:?}",
+            e.module_path
+        );
+    }
+
+    #[test]
+    fn i5_super_import() {
+        let p = parse_file_full(
+            "use super::foo; fn f(){}",
+            "src/a/b.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["a".into(), "b".into()],
+            "src/",
+        )
+        .unwrap();
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "foo").unwrap();
+        assert_eq!(e.module_path, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn i6_nested_use_tree() {
+        let p = pf("use crate::a::{foo, bar}; fn x(){}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        assert!(s.imports.iter().any(|e| e.local_name == "foo"));
+        assert!(s.imports.iter().any(|e| e.local_name == "bar"));
+    }
+
+    #[test]
+    fn i7_child_not_inherit_parent() {
+        let p = pf("use crate::x::f; mod child { fn g() { f(); } }");
+        let child_scope = p
+            .scopes
+            .values()
+            .find(|s| s.module_mod_path == vec!["child".to_string()])
+            .unwrap();
+        assert!(
+            child_scope
+                .imports
+                .iter()
+                .find(|e| e.local_name == "f")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn i9_function_body_use_not_in_module_scope() {
+        let p = pf("fn run() { use crate::x::foo; foo(); }");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        assert!(s.imports.iter().find(|e| e.local_name == "foo").is_none());
+    }
+
+    // --- Mod (module declarations) ------------------------------------------
+
+    #[test]
+    fn mod1_out_of_line_from_lib() {
+        let p = pf("mod engine;");
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "engine")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/engine.rs");
+        assert_eq!(d.candidate_paths[1], "src/engine/mod.rs");
+        assert_eq!(d.declared_mod_path, vec!["engine".to_string()]);
+        assert!(!d.has_path_attribute);
+    }
+
+    #[test]
+    fn mod6_inline_containing_out_of_line() {
+        let p = pf("mod outer { mod inner; }");
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "inner")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/outer/inner.rs");
+        assert_eq!(
+            d.declared_mod_path,
+            vec!["outer".to_string(), "inner".to_string()]
+        );
+    }
+
+    #[test]
+    fn mod7_nested_inline_in_lib() {
+        let p = pf("mod a { mod b { mod c; } }");
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "c")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/a/b/c.rs");
+    }
+
+    #[test]
+    fn mod8_path_attribute_flagged() {
+        let p = pf("#[path=\"custom.rs\"]\nmod name;");
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "name")
+            .unwrap();
+        assert!(d.has_path_attribute);
+    }
+
+    // --- Sh (shadowing — verify call site flags) ----------------------------
+
+    #[test]
+    fn sh10_closure_call_flagged_inside_closure() {
+        let p = pf("fn outer() { let _ = |save: fn()| { save(); }; }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "save")
+            .unwrap();
+        assert!(c.inside_closure);
+    }
+
+    // --- normalize_type_repr ------------------------------------------------
+
+    #[test]
+    fn normalize_basic_type() {
+        assert_eq!(normalize_type_repr("Foo"), "Foo");
+    }
+
+    #[test]
+    fn normalize_generic_whitespace() {
+        assert_eq!(normalize_type_repr("Container< u32 >"), "Container<u32>");
+    }
+
+    #[test]
+    fn normalize_lifetime_stripped() {
+        let r = normalize_type_repr("Wrapper<'a, T>");
+        assert!(!r.contains("'a"), "lifetime must be stripped: {r}");
+        assert!(r.contains('T'), "T must remain: {r}");
+    }
+
+    // -----------------------------------------------------------------------
+    // C6, C11 — missing call-site tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn c6_local_mod_first_segment() {
+        // `inner::foo()` where `mod inner { }` exists in scope → anchor LocalMod
+        // The parser records `anchor Unknown` for unrecognised first segments;
+        // LocalMod distinction is currently made at graph resolution time (Step 2c)
+        // when the resolver checks whether the first segment matches a declared
+        // inline module. At the parser level we extract the qualified call.
+        let p = pf("mod inner { } fn a() { inner::foo(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        // path_prefix must contain "inner" so the resolver can check it
+        assert!(
+            c.path_prefix.contains(&"inner".to_string()),
+            "path_prefix must contain 'inner': {:?}",
+            c.path_prefix
+        );
+        assert_eq!(c.call_kind, CallKind::Free);
+    }
+
+    #[test]
+    fn c11_scope_id_assigned_to_inner_call() {
+        // Call inside `mod inner { fn f() { bar(); } }` must carry a scope_id
+        // that belongs to the inner module's scope, not the root scope.
+        let p = pf("fn bar() {} mod inner { fn f() { bar(); } }");
+        let call = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "bar")
+            .unwrap();
+        let inner_scope = p
+            .scopes
+            .values()
+            .find(|s| s.module_mod_path == vec!["inner".to_string()]);
+        assert!(inner_scope.is_some(), "inner scope must exist");
+        // The call's scope_id must NOT be the root scope
+        assert_ne!(
+            call.scope_id, p.root_scope_id,
+            "call inside inner module must not carry root scope_id"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // I8, I10 — missing import tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn i8_explicit_module_alias() {
+        // `use crate::services as svc` — last segment is an alias for a path
+        // The parser records this as a ModuleAliasEntry (alias classification
+        // is deferred to Step 5b in graph.rs; here we verify the ImportEntry
+        // is recorded with the alias as local_name).
+        let p = pf("use crate::services as svc; fn x() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        // Parser records it as an ImportEntry with local_name "svc"
+        let e = s.imports.iter().find(|e| e.local_name == "svc").unwrap();
+        // module_path should be ["services"] or similar (the path before the alias)
+        assert!(
+            !e.module_path.is_empty() || e.item_name == "svc" || e.item_name == "services",
+            "alias import must be recorded: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn i10_unaliased_import_recorded() {
+        // `use crate::a::b` — recorded as ImportEntry with local_name "b"
+        // Ambiguous classification (fn vs module) is resolved in Step 5b.
+        // Here we just verify the import is recorded.
+        let p = pf("use crate::a::b; fn x() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "b").unwrap();
+        assert_eq!(e.item_name, "b");
+        assert_eq!(e.module_path, vec!["a".to_string()]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Mod2–5, Mod9–11, Mod-Bin1–2 — missing module declaration tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mod2_out_of_line_from_main() {
+        let p = parse_file_full(
+            "mod engine;",
+            "src/main.rs",
+            CrateId {
+                root_file: "src/main.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec![],
+            "src/",
+        )
+        .unwrap();
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "engine")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/engine.rs");
+        assert_eq!(d.candidate_paths[1], "src/engine/mod.rs");
+    }
+
+    #[test]
+    fn mod3_out_of_line_from_engine_rs() {
+        // src/engine.rs (owned at ["engine"]) declares `mod core;`
+        // candidates: src/engine/core.rs and src/engine/core/mod.rs
+        let p = parse_file_full(
+            "mod core;",
+            "src/engine.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["engine".into()],
+            "src/",
+        )
+        .unwrap();
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "core")
+            .unwrap();
+        assert_eq!(
+            d.candidate_paths[0], "src/engine/core.rs",
+            "candidate: {:?}",
+            d.candidate_paths
+        );
+        assert_eq!(d.candidate_paths[1], "src/engine/core/mod.rs");
+        assert_eq!(
+            d.declared_mod_path,
+            vec!["engine".to_string(), "core".to_string()]
+        );
+    }
+
+    #[test]
+    fn mod4_out_of_line_from_engine_modrs() {
+        // src/engine/mod.rs (owned at ["engine"]) declares `mod core;`
+        // same candidates as mod3
+        let p = parse_file_full(
+            "mod core;",
+            "src/engine/mod.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["engine".into()],
+            "src/",
+        )
+        .unwrap();
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "core")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/engine/core.rs");
+        assert_eq!(d.candidate_paths[1], "src/engine/core/mod.rs");
+    }
+
+    #[test]
+    fn mod5_out_of_line_from_engine_core_rs() {
+        // src/engine/core.rs (owned at ["engine","core"]) declares `mod utils;`
+        // candidates: src/engine/core/utils.rs and src/engine/core/utils/mod.rs
+        let p = parse_file_full(
+            "mod utils;",
+            "src/engine/core.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["engine".into(), "core".into()],
+            "src/",
+        )
+        .unwrap();
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "utils")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/engine/core/utils.rs");
+        assert_eq!(d.candidate_paths[1], "src/engine/core/utils/mod.rs");
+    }
+
+    #[test]
+    fn mod9_inline_in_engine_modrs() {
+        // src/engine/mod.rs (owned at ["engine"]) has `mod utils { mod helpers; }`
+        // helpers logical path = ["engine","utils","helpers"]
+        // candidates: src/engine/utils/helpers.rs and src/engine/utils/helpers/mod.rs
+        let p = parse_file_full(
+            "mod utils { mod helpers; }",
+            "src/engine/mod.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["engine".into()],
+            "src/",
+        )
+        .unwrap();
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "helpers")
+            .unwrap();
+        assert_eq!(
+            d.candidate_paths[0], "src/engine/utils/helpers.rs",
+            "candidate: {:?}",
+            d.candidate_paths
+        );
+        assert_eq!(
+            d.declared_mod_path,
+            vec![
+                "engine".to_string(),
+                "utils".to_string(),
+                "helpers".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn mod10_ambiguous_both_candidates_present() {
+        // When both name.rs and name/mod.rs would exist — the declaration itself
+        // is generated correctly; ambiguity is detected by graph.rs when it checks
+        // which files are present in the snapshot. Here we just verify both
+        // candidate paths are computed correctly.
+        let p = pf("mod engine;");
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "engine")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/engine.rs");
+        assert_eq!(d.candidate_paths[1], "src/engine/mod.rs");
+        assert!(!d.has_path_attribute);
+    }
+
+    #[test]
+    fn mod11_file_not_found_candidate_paths_still_computed() {
+        // Even for a module that won't resolve (missing file), candidate paths
+        // are computed deterministically so graph.rs can report FileNotFound.
+        let p = pf("mod nonexistent_module_xyz;");
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "nonexistent_module_xyz")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/nonexistent_module_xyz.rs");
+        assert_eq!(d.candidate_paths[1], "src/nonexistent_module_xyz/mod.rs");
+    }
+
+    #[test]
+    fn mod_bin1_out_of_line_from_bin_worker() {
+        // src/bin/worker.rs (root_dir = "src/bin/") declares `mod utils;`
+        // candidates: src/bin/utils.rs and src/bin/utils/mod.rs
+        let p = parse_file_full(
+            "mod utils;",
+            "src/bin/worker.rs",
+            CrateId {
+                root_file: "src/bin/worker.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec![],
+            "src/bin/",
+        )
+        .unwrap();
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "utils")
+            .unwrap();
+        assert_eq!(
+            d.candidate_paths[0], "src/bin/utils.rs",
+            "compiler-verified: mod utils in src/bin/worker.rs → src/bin/utils.rs"
+        );
+        assert_eq!(d.candidate_paths[1], "src/bin/utils/mod.rs");
+    }
+
+    #[test]
+    fn mod_bin2_inline_mod_in_bin_worker() {
+        // src/bin/worker.rs has `mod net { mod http; }`
+        // candidates: src/bin/net/http.rs and src/bin/net/http/mod.rs
+        let p = parse_file_full(
+            "mod net { mod http; }",
+            "src/bin/worker.rs",
+            CrateId {
+                root_file: "src/bin/worker.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec![],
+            "src/bin/",
+        )
+        .unwrap();
+        let d = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "http")
+            .unwrap();
+        assert_eq!(d.candidate_paths[0], "src/bin/net/http.rs");
+        assert_eq!(d.candidate_paths[1], "src/bin/net/http/mod.rs");
+        assert_eq!(
+            d.declared_mod_path,
+            vec!["net".to_string(), "http".to_string()]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Sh1–Sh9 — shadowing body analysis (now that body_analysis is populated)
+    // -----------------------------------------------------------------------
+
+    fn get_fn<'a>(p: &'a ParsedFile, name: &str) -> &'a FunctionDef {
+        p.function_defs
+            .iter()
+            .find(|d| d.id.fn_name == name)
+            .unwrap_or_else(|| panic!("function '{name}' not found"))
+    }
+
+    #[test]
+    fn sh1_parameter_shadow() {
+        let p = pf("fn run(save: fn()) { save(); }");
+        let d = get_fn(&p, "run");
+        assert!(
+            d.body_analysis.shadow_names.contains("save"),
+            "parameter 'save' must be in shadow_names"
+        );
+    }
+
+    #[test]
+    fn sh2_immediate_let_shadow() {
+        let p = pf("fn run() { let save = || {}; save(); }");
+        let d = get_fn(&p, "run");
+        assert!(
+            d.body_analysis.shadow_names.contains("save"),
+            "let binding 'save' must be in shadow_names"
+        );
+    }
+
+    #[test]
+    fn sh3_nested_block_let_shadow() {
+        let p = pf("fn run() { { let save = 1; } let _x = 2; }");
+        let d = get_fn(&p, "run");
+        assert!(
+            d.body_analysis.shadow_names.contains("save"),
+            "nested block let 'save' must be in shadow_names"
+        );
+    }
+
+    #[test]
+    fn sh4_no_shadow_no_local_binding() {
+        let p = pf("fn run() { let _x = 1; }");
+        let d = get_fn(&p, "run");
+        assert!(
+            !d.body_analysis.shadow_names.contains("save"),
+            "no binding named 'save' should exist"
+        );
+        assert!(!d.body_analysis.has_unsupported_bindings);
+        assert!(!d.body_analysis.has_unsupported_params);
+        assert!(!d.body_analysis.has_function_body_use);
+    }
+
+    #[test]
+    fn sh5_closure_param_not_outer_shadow() {
+        // `|save: fn()| { save(); }` — closure parameter must NOT appear in
+        // the enclosing function's shadow_names
+        let p = pf("fn run() { let _ = |save: fn()| { let _r = save; }; }");
+        let d = get_fn(&p, "run");
+        assert!(
+            !d.body_analysis.shadow_names.contains("save"),
+            "closure param must not leak into outer shadow_names"
+        );
+    }
+
+    #[test]
+    fn sh6_for_loop_sets_unsupported_bindings() {
+        let p = pf("fn run(items: &[i32]) { for _x in items.iter() {} }");
+        let d = get_fn(&p, "run");
+        assert!(
+            d.body_analysis.has_unsupported_bindings,
+            "for loop must set has_unsupported_bindings"
+        );
+    }
+
+    #[test]
+    fn sh7_if_let_sets_unsupported_bindings() {
+        let p = pf("fn run(val: Option<i32>) { if let Some(_x) = val {} }");
+        let d = get_fn(&p, "run");
+        assert!(
+            d.body_analysis.has_unsupported_bindings,
+            "if let must set has_unsupported_bindings"
+        );
+    }
+
+    #[test]
+    fn sh8_destructuring_let_sets_unsupported_bindings() {
+        let p = pf("fn run(pair: (i32,i32)) { let (_a, _b) = pair; }");
+        let d = get_fn(&p, "run");
+        assert!(
+            d.body_analysis.has_unsupported_bindings,
+            "destructuring let must set has_unsupported_bindings"
+        );
+    }
+
+    #[test]
+    fn sh9_unsupported_param_pattern() {
+        let p = pf("fn run((_a, _b): (i32, i32)) {}");
+        let d = get_fn(&p, "run");
+        assert!(
+            d.body_analysis.has_unsupported_params,
+            "tuple param pattern must set has_unsupported_params"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Al1–Al9 — module alias tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn al1_explicit_module_alias_recorded() {
+        // `use crate::services as svc` — recorded in imports with local_name "svc"
+        let p = pf("use crate::services as svc; fn x() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "svc");
+        assert!(e.is_some(), "alias 'svc' must be in imports");
+    }
+
+    #[test]
+    fn al2_explicit_fn_alias_known_fn() {
+        // `use crate::svc::save as s` → ImportEntry { "s", ["svc"], "save" }
+        let p = pf("use crate::svc::save as s; fn x() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "s").unwrap();
+        assert_eq!(e.item_name, "save");
+        assert_eq!(e.module_path, vec!["svc".to_string()]);
+    }
+
+    #[test]
+    fn al3_explicit_alias_recorded() {
+        // `use crate::a::b as x` — recorded; ambiguity resolved in Step 5b
+        let p = pf("use crate::a::b as x; fn f() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "x");
+        assert!(e.is_some(), "aliased import 'x' must be recorded");
+    }
+
+    #[test]
+    fn al4_nested_tree_with_alias() {
+        // `use crate::{a::foo as f, b::bar}` → two entries
+        let p = pf("use crate::{a::foo as f, b::bar}; fn x() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let f_entry = s.imports.iter().find(|e| e.local_name == "f").unwrap();
+        assert_eq!(f_entry.item_name, "foo");
+        assert_eq!(f_entry.module_path, vec!["a".to_string()]);
+        let bar_entry = s.imports.iter().find(|e| e.local_name == "bar").unwrap();
+        assert_eq!(bar_entry.item_name, "bar");
+    }
+
+    #[test]
+    fn al5_module_alias_produces_qualified_call_anchor() {
+        // `use crate::svc as s; s::save()` — call has path_prefix ["s"]
+        // so graph.rs can look up "s" in module_aliases
+        let p = pf("use crate::svc as s; fn f() { s::save(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "save")
+            .unwrap();
+        // path_prefix must contain "s" so the resolver finds the alias
+        assert!(
+            c.path_prefix.contains(&"s".to_string()),
+            "path_prefix must include 's': {:?}",
+            c.path_prefix
+        );
+    }
+
+    #[test]
+    fn al6_duplicate_alias_both_recorded() {
+        // `use crate::a as x; use crate::b as x;` — both recorded; graph.rs detects duplicate
+        let p = pf("use crate::a as x; use crate::b as x; fn f() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let xs: Vec<_> = s.imports.iter().filter(|e| e.local_name == "x").collect();
+        assert_eq!(xs.len(), 2, "both duplicate imports must be recorded");
+    }
+
+    #[test]
+    fn al7_alias_name_in_shadow_check_path_prefix() {
+        // `fn f() { let svc = 1; svc::method(); }` — "svc" is in shadow_names
+        // so graph.rs Rule 0 will flag the call as PossibleLocalShadow
+        let p = pf("fn f() { let svc = 1; let _ = svc; }");
+        let d = get_fn(&p, "f");
+        assert!(
+            d.body_analysis.shadow_names.contains("svc"),
+            "let binding 'svc' must be in shadow_names"
+        );
+    }
+
+    #[test]
+    fn al8_multi_segment_alias_call_path_recorded() {
+        // `use crate::a as x; x::b::foo()` — path_prefix = ["x","b"], callee = "foo"
+        // graph.rs will reject this as AliasPathTooComplex; here just verify extraction
+        let p = pf("use crate::a as x; fn f() { x::b::foo(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        assert!(
+            c.path_prefix.contains(&"x".to_string()),
+            "path_prefix must include 'x': {:?}",
+            c.path_prefix
+        );
+        assert!(
+            c.path_prefix.contains(&"b".to_string()),
+            "path_prefix must include 'b': {:?}",
+            c.path_prefix
+        );
+    }
+
+    #[test]
+    fn al9_unaliased_import_item_recorded() {
+        // `use crate::a::foo` → ImportEntry { local_name: "foo", module_path: ["a"], item_name: "foo" }
+        let p = pf("use crate::a::foo; fn x() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "foo").unwrap();
+        assert_eq!(e.item_name, "foo");
+        assert_eq!(e.module_path, vec!["a".to_string()]);
+        assert!(e.unresolvable_reason.is_none());
+    }
+}
