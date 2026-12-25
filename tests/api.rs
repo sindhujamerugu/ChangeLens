@@ -1,0 +1,599 @@
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use changelens::api::{AppState, MAX_REQUEST_BODY_BYTES, build_router};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::path::Path;
+use tower::ServiceExt;
+
+struct TestRepo {
+    _dir: tempfile::TempDir,
+    repo: git2::Repository,
+}
+
+impl TestRepo {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir failed");
+        let repo = git2::Repository::init(dir.path()).expect("git init failed");
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "Test").unwrap();
+            config.set_str("user.email", "test@test.com").unwrap();
+        }
+        TestRepo { _dir: dir, repo }
+    }
+
+    fn path(&self) -> &Path {
+        self._dir.path()
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let full = self.path().join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+        let mut idx = self.repo.index().unwrap();
+        idx.add_path(Path::new(rel)).unwrap();
+        idx.write().unwrap();
+    }
+
+    fn commit(&self, msg: &str) -> String {
+        let sig = self.repo.signature().unwrap();
+        let tree_oid = self.repo.index().unwrap().write_tree().unwrap();
+        let tree = self.repo.find_tree(tree_oid).unwrap();
+        let parents: Vec<git2::Commit> = self
+            .repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .map(|c| vec![c])
+            .unwrap_or_default();
+        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
+        self.repo
+            .commit(Some("HEAD"), &sig, &sig, msg, &tree, &parent_refs)
+            .unwrap()
+            .to_string()
+    }
+}
+
+async fn send_json(
+    app: axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<String>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let req = match body {
+        Some(raw) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(raw))
+            .unwrap(),
+        None => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            builder.body(Body::empty()).unwrap()
+        }
+    };
+
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON body ({e}): {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, json)
+}
+
+#[tokio::test]
+async fn health_returns_ok_and_version() {
+    let app = build_router(AppState::default());
+    let (status, body) = send_json(app, Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn analyze_valid_repo_returns_direct_and_indirect_impact_and_risk() {
+    let r = TestRepo::new();
+    r.write(
+        "src/lib.rs",
+        "fn calculate_price() -> i32 {\n    10\n}\n\nfn generate_invoice() -> i32 {\n    calculate_price()\n}\n\nfn send_payment() -> i32 {\n    generate_invoice()\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn smoke() {}\n}\n",
+    );
+    let base = r.commit("base");
+
+    r.write(
+        "src/lib.rs",
+        "fn calculate_price() -> i32 {\n    20\n}\n\nfn generate_invoice() -> i32 {\n    calculate_price()\n}\n\nfn send_payment() -> i32 {\n    generate_invoice()\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn smoke() {}\n}\n",
+    );
+    let target = r.commit("target");
+
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": base,
+        "target_ref": target,
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Metadata
+    assert_eq!(body["metadata"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["metadata"]["any_changed_files"], true);
+    assert_eq!(body["metadata"]["total_changed_functions"], 1);
+    assert_eq!(body["metadata"]["files_with_function_hits"], 1);
+    assert!(body["metadata"]["snapshot_ref"].as_str().is_some());
+
+    // Changed files & functions
+    assert_eq!(body["changed_files"].as_array().unwrap().len(), 1);
+    assert_eq!(body["changed_files"][0]["status"], "Modified");
+    assert_eq!(body["changed_functions"][0]["name"], "calculate_price");
+    assert_eq!(body["changed_functions"][0]["change_kind"], "Modified");
+
+    // Matched changed function
+    assert_eq!(
+        body["matched_changed_functions"][0]["match_status"],
+        "Confirmed"
+    );
+    assert_eq!(
+        body["matched_changed_functions"][0]["matched_symbol"]["fn_name"],
+        "calculate_price"
+    );
+
+    // Direct impact with exact call-site evidence
+    let direct = body["directly_impacted"].as_array().unwrap();
+    assert_eq!(direct.len(), 1, "{body}");
+    assert_eq!(direct[0]["symbol"]["fn_name"], "generate_invoice");
+    assert_eq!(direct[0]["hop_distance"], 1);
+    assert_eq!(
+        direct[0]["path_to_changed"][0]["call_site"]["file"],
+        "src/lib.rs"
+    );
+    assert_eq!(
+        direct[0]["path_to_changed"][0]["call_site"]["start_line"],
+        6
+    );
+    assert_eq!(direct[0]["path_to_changed"][0]["call_site"]["start_col"], 5);
+
+    // Indirect impact with 2-hop path evidence
+    let indirect = body["indirectly_impacted"].as_array().unwrap();
+    assert_eq!(indirect.len(), 1, "{body}");
+    assert_eq!(indirect[0]["symbol"]["fn_name"], "send_payment");
+    assert_eq!(indirect[0]["hop_distance"], 2);
+    assert_eq!(
+        indirect[0]["path_to_changed"][0]["call_site"]["start_line"],
+        10
+    );
+    assert_eq!(
+        indirect[0]["path_to_changed"][1]["call_site"]["start_line"],
+        6
+    );
+
+    // Risk assessment serialization
+    let risk = &body["risk_assessment"];
+    assert_eq!(
+        risk["disclaimer"],
+        "Risk score is a review-priority heuristic, not a probability that the code contains a bug."
+    );
+    assert!(risk["score"].as_u64().is_some());
+    assert_eq!(risk["data_completeness_pct"], 100);
+    let factors = risk["factors"].as_array().unwrap();
+    assert_eq!(factors.len(), 4);
+    assert_eq!(factors[0]["kind"], "DependencyFanOut");
+    assert_eq!(factors[0]["nature"], "MeasuredFact");
+    assert_eq!(factors[0]["status"], "Available");
+    assert_eq!(factors[0]["evidence"][0]["type"], "FanOut");
+    assert_eq!(factors[0]["evidence"][0]["unique_impacted_count"], 2);
+    assert_eq!(factors[1]["kind"], "ImpactDepth");
+    assert_eq!(factors[1]["evidence"][0]["type"], "Depth");
+    assert_eq!(factors[1]["evidence"][0]["max_impact_depth"], 2);
+    assert_eq!(factors[2]["kind"], "CodeChurn");
+    assert_eq!(factors[2]["evidence"][0]["type"], "FileChurn");
+    assert_eq!(factors[3]["kind"], "TestProtection");
+    assert_eq!(factors[3]["nature"], "Heuristic");
+    assert_eq!(factors[3]["evidence"][0]["type"], "TestProtection");
+    assert_eq!(
+        factors[3]["evidence"][0]["disclaimer"],
+        "Static test presence does not establish execution or coverage."
+    );
+
+    // Top-level caveats include static reachability disclaimer
+    assert!(body["caveats"].as_array().unwrap().iter().any(|c| {
+        c.as_str()
+            .unwrap_or("")
+            .contains("not a confirmed runtime bug")
+    }));
+}
+
+#[tokio::test]
+async fn analyze_invalid_repo_path_returns_400() {
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": "Z:/definitely/does/not/exist/changelens_missing",
+        "base_ref": "HEAD~1",
+        "target_ref": "HEAD",
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_REPO_PATH");
+}
+
+#[tokio::test]
+async fn analyze_invalid_git_ref_returns_404() {
+    let r = TestRepo::new();
+    r.write("src/lib.rs", "fn a() {}\n");
+    let target = r.commit("init");
+
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": "nonexistent-ref-xyz",
+        "target_ref": target,
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_GIT_REF");
+}
+
+#[tokio::test]
+async fn analyze_empty_and_malformed_json_returns_400() {
+    // Empty body
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON");
+
+    // Malformed JSON syntax
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some("{not valid json".to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON");
+
+    // Missing required field (Axum JsonDataError returns 422 Unprocessable Entity)
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(json!({ "repo_path": "." }).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON");
+
+    // Empty base_ref string
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(
+            json!({
+                "repo_path": ".",
+                "base_ref": "   ",
+                "target_ref": "HEAD",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_REQUEST");
+}
+
+#[tokio::test]
+async fn analyze_changed_function_kinds_added_modified_deleted() {
+    let r = TestRepo::new();
+    r.write(
+        "src/lib.rs",
+        "fn keep_mod() -> i32 {\n    1\n}\nfn removed_fn() {}\n",
+    );
+    let base = r.commit("base");
+
+    r.write(
+        "src/lib.rs",
+        "fn keep_mod() -> i32 {\n    2\n}\nfn added_fn() {}\n",
+    );
+    let target = r.commit("mix");
+
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": base,
+        "target_ref": target,
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let funcs = body["changed_functions"].as_array().unwrap();
+    assert_eq!(funcs.len(), 3, "{body}");
+    assert!(
+        funcs
+            .iter()
+            .any(|f| f["name"] == "added_fn" && f["change_kind"] == "Added")
+    );
+    assert!(
+        funcs
+            .iter()
+            .any(|f| f["name"] == "keep_mod" && f["change_kind"] == "Modified")
+    );
+    assert!(
+        funcs
+            .iter()
+            .any(|f| f["name"] == "removed_fn" && f["change_kind"] == "Deleted")
+    );
+
+    // Deleted function must appear in skipped_changes with FunctionDeletedOrMoved.
+    let skipped = body["skipped_changes"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["fn_name"] == "removed_fn" && s["reason"] == "FunctionDeletedOrMoved"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_unavailable_evidence_serialization_without_crate_roots() {
+    let r = TestRepo::new();
+    r.write("math.rs", "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n");
+    let base = r.commit("base");
+    r.write(
+        "math.rs",
+        "fn add(a: i32, b: i32) -> i32 {\n    a + b + 1\n}\n",
+    );
+    let target = r.commit("modify standalone");
+
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": base,
+        "target_ref": target,
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let risk = &body["risk_assessment"];
+    assert_eq!(risk["data_completeness_pct"], 40, "{body}");
+    let factors = risk["factors"].as_array().unwrap();
+    assert_eq!(factors[0]["kind"], "DependencyFanOut");
+    assert_eq!(factors[0]["status"], "Unavailable");
+    assert!(factors[0]["normalized_score"].is_null());
+    assert!(factors[0]["weighted_contribution"].is_null());
+    assert_eq!(factors[0]["evidence"][0]["type"], "Unavailable");
+
+    assert_eq!(factors[1]["kind"], "ImpactDepth");
+    assert_eq!(factors[1]["status"], "Unavailable");
+    assert!(factors[1]["normalized_score"].is_null());
+    assert!(factors[1]["weighted_contribution"].is_null());
+    assert_eq!(factors[1]["evidence"][0]["type"], "Unavailable");
+
+    assert_eq!(factors[2]["kind"], "CodeChurn");
+    assert_eq!(factors[2]["status"], "Available");
+    assert_eq!(factors[3]["kind"], "TestProtection");
+    assert_eq!(factors[3]["status"], "Available");
+    assert_eq!(factors[3]["evidence"][0]["repo_has_tests"], false);
+
+    assert!(
+        body["skipped_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["reason"] == "CrateNotDiscovered")
+    );
+}
+
+#[tokio::test]
+async fn analyze_unresolved_calls_never_become_resolved_impacts() {
+    let r = TestRepo::new();
+    r.write(
+        "src/lib.rs",
+        "use std::fs::read_to_string;\nfn helper() {}\nfn caller() {\n    read_to_string(\"x\");\n    helper();\n}\n",
+    );
+    let base = r.commit("base");
+    r.write(
+        "src/lib.rs",
+        "use std::fs::read_to_string;\nfn helper() {\n    let _z = 1;\n}\nfn caller() {\n    read_to_string(\"x\");\n    helper();\n}\n",
+    );
+    let target = r.commit("modify helper");
+
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": base,
+        "target_ref": target,
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let unresolved = body["unresolved_calls"].as_array().unwrap();
+    assert_eq!(unresolved.len(), 1, "{body}");
+    assert_eq!(unresolved[0]["callee_name"], "read_to_string");
+    assert_eq!(unresolved[0]["reason"], "UnresolvableImport");
+    assert_eq!(unresolved[0]["call_site"]["start_line"], 6);
+
+    let direct = body["directly_impacted"].as_array().unwrap();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0]["symbol"]["fn_name"], "caller");
+    assert!(body["indirectly_impacted"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn analyze_include_flags_match_cli_modes() {
+    let r = TestRepo::new();
+    r.write("src/lib.rs", "fn a() {}\nfn b() { a(); }\n");
+    let base = r.commit("base");
+    r.write(
+        "src/lib.rs",
+        "fn a() {\n    let _x = 1;\n}\nfn b() { a(); }\n",
+    );
+    let target = r.commit("modify");
+
+    // include_graph = false -> graph_stats null, risk_assessment null
+    let p_no_graph = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": base,
+        "target_ref": target,
+        "include_graph": false,
+    })
+    .to_string();
+    let (s1, b1) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(p_no_graph),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert!(b1["graph_stats"].is_null());
+    assert!(b1["risk_assessment"].is_null());
+
+    // include_risk = false -> graph_stats present, risk_assessment null
+    let p_no_risk = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": base,
+        "target_ref": target,
+        "include_risk": false,
+    })
+    .to_string();
+    let (s2, b2) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(p_no_risk),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert!(b2["graph_stats"].is_object());
+    assert!(b2["risk_assessment"].is_null());
+}
+
+#[tokio::test]
+async fn analyze_concurrent_requests_are_safe_and_deterministic() {
+    let r = TestRepo::new();
+    r.write(
+        "src/lib.rs",
+        "mod a;\nmod b;\nfn root() {\n    crate::a::one();\n}\n",
+    );
+    r.write("src/a.rs", "pub fn one() {\n    crate::b::two();\n}\n");
+    r.write("src/b.rs", "pub fn two() {}\n");
+    let base = r.commit("base");
+    r.write("src/b.rs", "pub fn two() {\n    let _x = 1;\n}\n");
+    let target = r.commit("change two");
+
+    // Deliberately cap concurrency at 2 while firing 6 parallel requests.
+    let app = build_router(AppState::new(2));
+    let payload = json!({
+        "repo_path": r.path().to_string_lossy(),
+        "base_ref": base,
+        "target_ref": target,
+    })
+    .to_string();
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let app_clone = app.clone();
+        let body_clone = payload.clone();
+        handles.push(tokio::spawn(async move {
+            send_json(app_clone, Method::POST, "/api/analyze", Some(body_clone)).await
+        }));
+    }
+
+    let mut first: Option<Value> = None;
+    for h in handles {
+        let (status, body) = h.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        match &first {
+            None => first = Some(body),
+            Some(expected) => assert_eq!(&body, expected),
+        }
+    }
+}
+
+#[tokio::test]
+async fn analyze_demo_repo_if_present() {
+    let demo = Path::new("D:/Rust/Samples/ChangeLensDemo");
+    if !demo.is_dir() {
+        return;
+    }
+
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": "D:/Rust/Samples/ChangeLensDemo",
+        "base_ref": "HEAD~1",
+        "target_ref": "HEAD",
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["graph_stats"]["crate_root_count"], 0);
+    assert_eq!(body["risk_assessment"]["data_completeness_pct"], 40);
+    assert_eq!(
+        body["risk_assessment"]["factors"][0]["status"],
+        "Unavailable"
+    );
+    assert_eq!(
+        body["risk_assessment"]["factors"][1]["status"],
+        "Unavailable"
+    );
+    assert_eq!(body["risk_assessment"]["factors"][2]["status"], "Available");
+    assert_eq!(body["risk_assessment"]["factors"][3]["status"], "Available");
+}
+
+#[tokio::test]
+async fn analyze_oversized_body_returns_413() {
+    let app = build_router(AppState::default());
+    let padding = "a".repeat(MAX_REQUEST_BODY_BYTES + 128);
+    let oversized = format!(r#"{{"repo_path":".","base_ref":"HEAD~1","target_ref":"{padding}"}}"#);
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(oversized)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"]["code"], "PAYLOAD_TOO_LARGE");
+    assert!(body["error"]["message"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn analyze_unsupported_content_type_returns_415() {
+    let app = build_router(AppState::default());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/analyze")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(
+            r#"{"repo_path":".","base_ref":"HEAD~1","target_ref":"HEAD"}"#,
+        ))
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+    assert_eq!(body["error"]["code"], "UNSUPPORTED_MEDIA_TYPE");
+    assert!(body["error"]["message"].as_str().is_some());
+}

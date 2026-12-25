@@ -1,3 +1,9 @@
+// libgit2-sys (via git2 0.19) calls Registry/CryptoAPI/Security functions
+// from advapi32 without emitting rustc-link-lib=advapi32 on Windows MSVC.
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {}
+
 use std::path::Path;
 use std::process::Command;
 

@@ -2,9 +2,10 @@
 name = "changelens"
 version = "0.1.0"
 edition = "2024"
+default-run = "changelens"
 
 # -----------------------------------------------------------------------------
-# Dependencies — Phase 1 only
+# Dependencies
 # -----------------------------------------------------------------------------
 
 [dependencies]
@@ -40,10 +41,25 @@ anyhow = "1"
 # dependency graph.  default-features = false excludes the serde feature.
 petgraph = { version = "0.6", default-features = false, features = ["graphmap"] }
 
+# axum: Async HTTP web framework for the Phase 4 REST API.
+axum = "0.8"
+
+# tokio: Async runtime used by Axum (spawn_blocking for sync git2/tree-sitter,
+# Semaphore for bounded concurrency, graceful shutdown signal handling).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+
+# serde / serde_json: Stable JSON serialization for API request/response DTOs.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [dev-dependencies]
 # tempfile: creates temporary directories for integration tests that need a
 # real Git repository.  Used only during testing; not compiled into the binary.
 tempfile = "3"
+
+# tower / http-body-util: in-process Router::oneshot testing for Axum routes.
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 # -----------------------------------------------------------------------------
 # Windows / MSVC build notes
