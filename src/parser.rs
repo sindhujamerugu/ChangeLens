@@ -2889,3 +2889,316 @@ fn f() {
         );
     }
 }
+
+// ===========================================================================
+// PHASE 3, Step 3a — AST-based inline test discovery (read-only)
+// ===========================================================================
+
+/// Result of AST-based test-attribute inspection for a single Rust source file.
+///
+/// Represents static syntax presence only — never runtime test execution or
+/// code coverage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestPresenceInfo {
+    /// True if any `#[cfg(test)]` module or recognized test function was found.
+    pub has_inline_tests: bool,
+    /// Inline modules annotated with `#[cfg(test)]`, in pre-order source order.
+    pub test_modules: Vec<TestModuleSpan>,
+    /// Functions annotated with a recognized test attribute, in pre-order source order.
+    pub test_functions: Vec<TestFunctionSpan>,
+}
+
+/// A `mod` item annotated with `#[cfg(test)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestModuleSpan {
+    pub name: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+/// A `function_item` annotated with a recognized test attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestFunctionSpan {
+    pub name: String,
+    pub attribute: String,
+    pub inside_cfg_test_mod: bool,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+/// Inspect Rust source text using tree-sitter syntax nodes to detect
+/// `#[cfg(test)]` modules and recognized test attributes:
+/// `#[test]`, `#[tokio::test]`, `#[async_std::test]`, `#[rstest]`, and
+/// `#[rstest::rstest]`.
+///
+/// Comments and string literals are never matched because only `attribute_item`
+/// siblings attached to `mod_item` and `function_item` nodes are inspected.
+pub fn find_test_items(source: &str) -> Result<TestPresenceInfo> {
+    let mut ts_parser = tree_sitter::Parser::new();
+    ts_parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .context("tree-sitter-rust grammar ABI mismatch")?;
+    let tree = ts_parser
+        .parse(source, None)
+        .context("tree-sitter parse returned None")?;
+
+    let mut info = TestPresenceInfo::default();
+    walk_for_tests(tree.root_node(), source.as_bytes(), false, &mut info);
+    info.has_inline_tests = !info.test_modules.is_empty() || !info.test_functions.is_empty();
+    Ok(info)
+}
+
+fn walk_for_tests(
+    node: Node,
+    source_bytes: &[u8],
+    in_cfg_test_mod: bool,
+    info: &mut TestPresenceInfo,
+) {
+    match node.kind() {
+        "mod_item" => {
+            let is_cfg_test = item_has_cfg_test(node, source_bytes);
+            if is_cfg_test {
+                let name = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source_bytes).ok())
+                    .unwrap_or_default()
+                    .to_string();
+                info.test_modules.push(TestModuleSpan {
+                    name,
+                    start_line: (node.start_position().row + 1) as u32,
+                    end_line: (node.end_position().row + 1) as u32,
+                });
+            }
+            let child_flag = in_cfg_test_mod || is_cfg_test;
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut cur = body.walk();
+                for child in body.children(&mut cur) {
+                    walk_for_tests(child, source_bytes, child_flag, info);
+                }
+            }
+            return;
+        }
+        "function_item" => {
+            if let Some(attr_name) = item_test_attribute(node, source_bytes) {
+                let name = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source_bytes).ok())
+                    .unwrap_or_default()
+                    .to_string();
+                info.test_functions.push(TestFunctionSpan {
+                    name,
+                    attribute: attr_name,
+                    inside_cfg_test_mod: in_cfg_test_mod,
+                    start_line: (node.start_position().row + 1) as u32,
+                    end_line: (node.end_position().row + 1) as u32,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    let mut cur = node.walk();
+    for child in node.children(&mut cur) {
+        walk_for_tests(child, source_bytes, in_cfg_test_mod, info);
+    }
+}
+
+fn collect_attached_attributes(item: Node) -> Vec<Node> {
+    let mut attrs = Vec::new();
+    let mut prev = item.prev_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => attrs.push(sib),
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        prev = sib.prev_sibling();
+    }
+    attrs.reverse();
+    attrs
+}
+
+fn item_has_cfg_test(mod_node: Node, source_bytes: &[u8]) -> bool {
+    for attr_item in collect_attached_attributes(mod_node) {
+        let mut cur = attr_item.walk();
+        for child in attr_item.named_children(&mut cur) {
+            if child.kind() == "attribute"
+                && let Some(name_node) = child.named_child(0)
+                && name_node.kind() == "identifier"
+                && name_node.utf8_text(source_bytes).ok() == Some("cfg")
+                && let Some(args) = child.child_by_field_name("arguments")
+                && token_tree_enables_test(args, source_bytes)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn token_tree_enables_test(tt: Node, source_bytes: &[u8]) -> bool {
+    let mut cur = tt.walk();
+    let children: Vec<Node> = tt.named_children(&mut cur).collect();
+    let mut i = 0;
+    while i < children.len() {
+        let c = children[i];
+        match c.kind() {
+            "identifier" => {
+                let text = c.utf8_text(source_bytes).unwrap_or("");
+                if text == "test" {
+                    return true;
+                }
+                if text == "not" {
+                    // Skip negated predicate arguments such as `#[cfg(not(test))]`.
+                    i += 1;
+                }
+            }
+            "token_tree" => {
+                if token_tree_enables_test(c, source_bytes) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn item_test_attribute(fn_node: Node, source_bytes: &[u8]) -> Option<String> {
+    for attr_item in collect_attached_attributes(fn_node) {
+        let mut cur = attr_item.walk();
+        for child in attr_item.named_children(&mut cur) {
+            if child.kind() == "attribute"
+                && let Some(path_node) = child.named_child(0)
+            {
+                let raw = path_node.utf8_text(source_bytes).unwrap_or("");
+                let normalized: String = raw.split_whitespace().collect();
+                if matches!(
+                    normalized.as_str(),
+                    "test" | "tokio::test" | "async_std::test" | "rstest" | "rstest::rstest"
+                ) {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod test_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn detects_cfg_test_module_and_recognized_test_attributes() {
+        let src = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sync_case() {}
+
+    #[tokio::test]
+    async fn tokio_case() {}
+
+    #[async_std::test]
+    async fn async_std_case() {}
+
+    #[rstest]
+    fn rstest_case() {}
+
+    mod nested {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn nested_case() {}
+    }
+}
+"#;
+        let info = find_test_items(src).unwrap();
+        assert!(info.has_inline_tests);
+        assert_eq!(info.test_modules.len(), 1);
+        assert_eq!(info.test_modules[0].name, "tests");
+        assert_eq!(info.test_functions.len(), 5);
+
+        let attrs: Vec<(&str, &str, bool)> = info
+            .test_functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.attribute.as_str(), f.inside_cfg_test_mod))
+            .collect();
+        assert_eq!(
+            attrs,
+            vec![
+                ("sync_case", "test", true),
+                ("tokio_case", "tokio::test", true),
+                ("async_std_case", "async_std::test", true),
+                ("rstest_case", "rstest", true),
+                ("nested_case", "tokio::test", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_comments_strings_and_non_test_cfg_attributes() {
+        let src = r##"
+// #[cfg(test)]
+/* #[test] */
+#[doc = "#[test] fn fake() {}"]
+#[cfg(feature = "test")]
+mod not_tests {
+    fn ordinary() {
+        let _s = "#[test] #[tokio::test] #[cfg(test)]";
+    }
+}
+
+#[cfg(not(test))]
+mod prod_only {
+    fn helper() {}
+}
+
+#[cfg(test_utils)]
+mod utils_mod {
+    fn util() {}
+}
+"##;
+        let info = find_test_items(src).unwrap();
+        assert!(!info.has_inline_tests);
+        assert!(info.test_modules.is_empty());
+        assert!(info.test_functions.is_empty());
+    }
+
+    #[test]
+    fn detects_cfg_all_test_and_standalone_test_fn() {
+        let src = r#"
+#[cfg(all(test, unix))]
+mod unix_tests {
+    #[test]
+    fn inside() {}
+}
+
+#[test]
+fn top_level_test() {}
+"#;
+        let info = find_test_items(src).unwrap();
+        assert!(info.has_inline_tests);
+        assert_eq!(info.test_modules.len(), 1);
+        assert_eq!(info.test_modules[0].name, "unix_tests");
+        assert_eq!(info.test_functions.len(), 2);
+        assert!(info.test_functions[0].inside_cfg_test_mod);
+        assert!(!info.test_functions[1].inside_cfg_test_mod);
+    }
+
+    #[test]
+    fn find_test_items_is_deterministic() {
+        let src = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a() {}
+    #[rstest::rstest]
+    fn b() {}
+}
+"#;
+        let r1 = find_test_items(src).unwrap();
+        let r2 = find_test_items(src).unwrap();
+        assert_eq!(r1, r2);
+    }
+}

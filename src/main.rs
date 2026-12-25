@@ -19,12 +19,13 @@ mod git;
 mod graph;
 mod impact;
 mod parser;
+mod scorer;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // CLI argument definition
@@ -57,6 +58,10 @@ struct Cli {
     /// Skip Phase 2 dependency graph construction and impact analysis.
     #[arg(long, default_value_t = false)]
     no_graph: bool,
+
+    /// Skip Phase 3 risk evidence collection and scoring.
+    #[arg(long, default_value_t = false)]
+    no_risk: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +354,7 @@ fn run_phase2_impact(
     let impact_result = impact::find_impacted(&bundle, &changed_refs);
 
     // Merge and deterministically sort skipped_changed entries.
-    let mut all_skipped: Vec<impact::SkippedChanged> = impact_result.skipped_changed;
+    let mut all_skipped: Vec<impact::SkippedChanged> = impact_result.skipped_changed.clone();
     all_skipped.extend(extra_skipped);
     all_skipped.sort_by(|a, b| {
         (&a.file, &a.fn_name, a.side, format!("{:?}", a.reason)).cmp(&(
@@ -598,6 +603,596 @@ fn run_phase2_impact(
         all_skipped.len()
     )?;
 
+    // --- 5. Phase 3: Risk evidence collection, scoring & reporting ---------
+    if cli.no_risk {
+        return Ok(());
+    }
+
+    run_phase3_risk(
+        cli,
+        summaries,
+        &rs_files,
+        &match_entries,
+        &impact_result,
+        &all_skipped,
+        out,
+    )
+}
+
+fn run_phase3_risk(
+    cli: &Cli,
+    summaries: &[FileChangeSummary],
+    rs_files: &[String],
+    match_entries: &[(&impact::ChangedFunctionRef, impact::MatchResult)],
+    impact_result: &impact::ImpactResult,
+    all_skipped: &[impact::SkippedChanged],
+    out: &mut impl Write,
+) -> Result<()> {
+    // Distinct target-side changed `.rs` files (exclude deleted files).
+    let target_files: BTreeSet<String> = summaries
+        .iter()
+        .filter(|s| s.file_diff.status != git::DiffStatus::Deleted)
+        .filter(|s| s.file_diff.new_path.ends_with(".rs"))
+        .map(|s| s.file_diff.new_path.clone())
+        .collect();
+
+    // Unique matched target-graph SymbolIds (Confirmed + Probable only; never Ambiguous).
+    let mut matched_ids: BTreeSet<parser::SymbolId> = BTreeSet::new();
+    let mut changed_fn_names: BTreeSet<String> = BTreeSet::new();
+    for (cref, m) in match_entries {
+        match m {
+            impact::MatchResult::Confirmed(id) | impact::MatchResult::Probable(id) => {
+                matched_ids.insert(id.clone());
+                changed_fn_names.insert(cref.fn_name.clone());
+            }
+            impact::MatchResult::Ambiguous(_) | impact::MatchResult::NotFound => {}
+        }
+    }
+
+    let mut collection_caveats: Vec<String> = Vec::new();
+    let impact_unavailable = matched_ids.is_empty() && !all_skipped.is_empty();
+
+    let (fan_out, depth) = if impact_unavailable {
+        let has_discovery_skip = all_skipped.iter().any(|s| {
+            matches!(
+                s.reason,
+                impact::SkippedReason::CrateNotDiscovered
+                    | impact::SkippedReason::ModuleOwnershipUnverified
+            )
+        });
+        let msg = if has_discovery_skip {
+            "Impact evidence (fan-out and depth) is unavailable because no changed functions were matched and crate/graph discovery skipped the relevant changes."
+        } else {
+            "Impact evidence (fan-out and depth) is unavailable because no changed functions were matched and all changed items were skipped."
+        };
+        collection_caveats.push(msg.to_string());
+        (None, None)
+    } else {
+        (
+            Some(collect_fan_out_signal(impact_result)),
+            Some(collect_depth_signal(impact_result)),
+        )
+    };
+
+    let (churn, churn_note) = collect_churn_signal(&cli.repo, &cli.to, &target_files);
+    if let Some(note) = churn_note {
+        collection_caveats.push(note);
+    }
+
+    let (test_protection, test_note) = collect_test_protection_signal(
+        &cli.repo,
+        &cli.to,
+        rs_files,
+        &target_files,
+        &changed_fn_names,
+    );
+    if let Some(note) = test_note {
+        collection_caveats.push(note);
+    }
+
+    let unique_impacted_function_count = fan_out.as_ref().map_or(0, |f| f.unique_impacted_count);
+    let max_impact_depth = depth.as_ref().map_or(0, |d| d.max_impact_depth);
+
+    let signals = scorer::ScoringSignals {
+        fan_out,
+        depth,
+        churn,
+        test_protection,
+        summary_facts: scorer::RiskSummaryFacts {
+            matched_changed_function_count: matched_ids.len(),
+            changed_file_count: target_files.len(),
+            unique_impacted_function_count,
+            max_impact_depth,
+            unresolved_call_count: impact_result.unresolved_calls.len(),
+            skipped_change_count: all_skipped.len(),
+        },
+    };
+
+    let assessment = scorer::score_from_signals(&signals);
+    print_risk_assessment(&assessment, &collection_caveats, out)
+}
+
+/// Deduplicate impacted functions by `SymbolId` and split into direct (1 hop)
+/// vs indirect (> 1 hop) counts without counting parallel edges multiple times.
+fn collect_fan_out_signal(impact_result: &impact::ImpactResult) -> scorer::FanOutSignal {
+    let mut by_id: BTreeMap<&parser::SymbolId, usize> = BTreeMap::new();
+    for imp in &impact_result.impacted {
+        let len = imp.path_to_changed.len();
+        by_id
+            .entry(&imp.id)
+            .and_modify(|existing| {
+                if len < *existing {
+                    *existing = len;
+                }
+            })
+            .or_insert(len);
+    }
+
+    let unique_impacted_count = by_id.len();
+    let direct_impacted_count = by_id.values().filter(|&&d| d == 1).count();
+    let indirect_impacted_count = by_id.values().filter(|&&d| d > 1).count();
+
+    scorer::FanOutSignal {
+        unique_impacted_count,
+        direct_impacted_count,
+        indirect_impacted_count,
+    }
+}
+
+/// Derive maximum shortest-path depth and a deterministic witness (smallest
+/// `SymbolId` among callers achieving that depth) directly from `ImpactResult`.
+fn collect_depth_signal(impact_result: &impact::ImpactResult) -> scorer::DepthSignal {
+    let witness = impact_result.impacted.iter().max_by(|a, b| {
+        a.path_to_changed
+            .len()
+            .cmp(&b.path_to_changed.len())
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    match witness {
+        None => scorer::DepthSignal {
+            max_impact_depth: 0,
+            witness_caller: None,
+            witness_path: Vec::new(),
+        },
+        Some(imp) => scorer::DepthSignal {
+            max_impact_depth: imp.path_to_changed.len(),
+            witness_caller: Some(imp.id.clone()),
+            witness_path: imp.path_to_changed.clone(),
+        },
+    }
+}
+
+/// Collect deterministic file-level churn from committed Git history without
+/// failing Phase 1/2 if history inspection errors.
+fn collect_churn_signal(
+    repo_path: &Path,
+    target_ref: &str,
+    target_files: &BTreeSet<String>,
+) -> (Option<scorer::ChurnSignal>, Option<String>) {
+    if target_files.is_empty() {
+        return (None, None);
+    }
+
+    let files_vec: Vec<String> = target_files.iter().cloned().collect();
+    match git::compute_file_churn(
+        repo_path,
+        target_ref,
+        &files_vec,
+        git::DEFAULT_CHURN_WINDOW_DAYS,
+        git::DEFAULT_CHURN_MAX_COMMITS,
+    ) {
+        Ok(report) => match report.file_commit_counts {
+            Some(counts) => {
+                let files: Vec<scorer::FileChurnEntry> = counts
+                    .into_iter()
+                    .map(|(file, distinct_commit_count)| scorer::FileChurnEntry {
+                        file,
+                        distinct_commit_count,
+                    })
+                    .collect();
+                (
+                    Some(scorer::ChurnSignal {
+                        files,
+                        window_days: report.window_days,
+                        commits_inspected: report.commits_inspected,
+                        truncated: report.truncated_by_limit,
+                        status: report.status,
+                    }),
+                    None,
+                )
+            }
+            None => (
+                None,
+                Some(format!(
+                    "Code churn counts unavailable (status: {:?}, commits inspected: {}, truncated: {}).",
+                    report.status, report.commits_inspected, report.truncated_by_limit
+                )),
+            ),
+        },
+        Err(e) => (
+            None,
+            Some(format!(
+                "Code churn collection failed and was marked Unavailable: {e:#}"
+            )),
+        ),
+    }
+}
+
+/// Collect read-only static test-presence evidence from committed blobs without
+/// inserting test files into the Phase 2 dependency graph.
+fn collect_test_protection_signal(
+    repo_path: &Path,
+    target_ref: &str,
+    rs_files: &[String],
+    target_files: &BTreeSet<String>,
+    changed_fn_names: &BTreeSet<String>,
+) -> (Option<scorer::TestProtectionSignal>, Option<String>) {
+    if target_files.is_empty() {
+        return (None, None);
+    }
+
+    let test_files = match git::list_test_rs_files(repo_path, target_ref) {
+        Ok(files) => files,
+        Err(e) => {
+            return (
+                None,
+                Some(format!(
+                    "Test file enumeration failed and was marked Unavailable: {e:#}"
+                )),
+            );
+        }
+    };
+
+    // Detect inline unit tests in changed target files.
+    let mut has_inline_tests = false;
+    for file in target_files {
+        let src = match git::read_blob(repo_path, target_ref, file) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    None,
+                    Some(format!(
+                        "Could not read '{file}' for inline test discovery: {e:#}"
+                    )),
+                );
+            }
+        };
+        let info = match parser::find_test_items(&src) {
+            Ok(i) => i,
+            Err(e) => {
+                return (
+                    None,
+                    Some(format!(
+                        "Could not inspect AST test items in '{file}': {e:#}"
+                    )),
+                );
+            }
+        };
+        if info.has_inline_tests {
+            has_inline_tests = true;
+        }
+    }
+
+    // Determine whether any detectable tests exist in the repository.
+    let mut repo_has_tests = !test_files.is_empty() || has_inline_tests;
+    if !repo_has_tests {
+        for file in rs_files {
+            if target_files.contains(file) {
+                continue;
+            }
+            let src = match git::read_blob(repo_path, target_ref, file) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        None,
+                        Some(format!(
+                            "Could not read '{file}' while checking repository test presence: {e:#}"
+                        )),
+                    );
+                }
+            };
+            let info = match parser::find_test_items(&src) {
+                Ok(i) => i,
+                Err(e) => {
+                    return (
+                        None,
+                        Some(format!(
+                            "Could not inspect AST test items in '{file}': {e:#}"
+                        )),
+                    );
+                }
+            };
+            if info.has_inline_tests {
+                repo_has_tests = true;
+                break;
+            }
+        }
+    }
+
+    // Build conservative identifier tokens from changed file stems and function names.
+    let mut target_tokens: BTreeSet<String> = BTreeSet::new();
+    for file in target_files {
+        if let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+            && !matches!(stem, "lib" | "main" | "mod")
+        {
+            target_tokens.insert(stem.to_string());
+        }
+    }
+    for fn_name in changed_fn_names {
+        if !matches!(
+            fn_name.as_str(),
+            "main" | "new" | "default" | "from" | "into" | "fmt"
+        ) {
+            target_tokens.insert(fn_name.clone());
+        }
+    }
+
+    let mut associated_integration_test_files: Vec<String> = Vec::new();
+    if !target_tokens.is_empty() {
+        for test_file in &test_files {
+            let src = match git::read_blob(repo_path, target_ref, test_file) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        None,
+                        Some(format!(
+                            "Could not read integration test file '{test_file}': {e:#}"
+                        )),
+                    );
+                }
+            };
+            let idents = extract_code_identifiers(&src);
+            if target_tokens.iter().any(|tok| idents.contains(tok)) {
+                associated_integration_test_files.push(test_file.clone());
+            }
+        }
+    }
+    associated_integration_test_files.sort();
+    associated_integration_test_files.dedup();
+
+    (
+        Some(scorer::TestProtectionSignal {
+            has_inline_tests,
+            associated_integration_test_files,
+            repo_has_tests,
+        }),
+        None,
+    )
+}
+
+/// Extract Rust code identifier tokens while skipping line comments, block
+/// comments, standard string literals, and raw string literals.
+fn extract_code_identifiers(source: &str) -> BTreeSet<String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = BTreeSet::new();
+
+    while i < len {
+        // Line comment: // ...
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: /* ... */ (supports nesting)
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: r"..." / r#"..."#
+        if bytes[i] == b'r' && i + 1 < len && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#') {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = 0usize;
+                        while k < hashes && j + 1 + k < len && bytes[j + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Standard string literal: "..."
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Identifier token: [A-Za-z_][A-Za-z0-9_]*
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if let Ok(tok) = std::str::from_utf8(&bytes[start..i]) {
+                tokens.insert(tok.to_string());
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    tokens
+}
+
+fn print_risk_assessment(
+    assessment: &scorer::RiskAssessment,
+    collection_caveats: &[String],
+    out: &mut impl Write,
+) -> Result<()> {
+    writeln!(out, "\n=== RISK ASSESSMENT ===")?;
+    writeln!(
+        out,
+        "Risk score is a review-priority heuristic, not a probability that the code contains a bug."
+    )?;
+    match assessment.score {
+        Some(score) => writeln!(out, "Overall score: {score}/100")?,
+        None => writeln!(out, "Overall score: Unknown")?,
+    }
+    writeln!(out, "Risk level: {:?}", assessment.level)?;
+    writeln!(
+        out,
+        "Data completeness: {}%",
+        assessment.data_completeness_pct
+    )?;
+
+    writeln!(out, "\nFactors:")?;
+    for f in &assessment.factors {
+        let norm_str = f
+            .normalized_score
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v}/100"));
+        let contrib_str = f
+            .weighted_contribution
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v}"));
+        writeln!(
+            out,
+            "  - {:?} [{:?}] [{:?}] base_weight={} normalized={} contribution={}",
+            f.kind, f.nature, f.status, f.base_weight, norm_str, contrib_str
+        )?;
+        writeln!(out, "      {}", f.explanation)?;
+
+        for ev in &f.evidence {
+            match ev {
+                scorer::RiskEvidence::FanOut {
+                    unique_impacted_count,
+                    direct_impacted_count,
+                    indirect_impacted_count,
+                } => {
+                    writeln!(
+                        out,
+                        "      evidence: unique={unique_impacted_count}, direct={direct_impacted_count}, indirect={indirect_impacted_count}"
+                    )?;
+                }
+                scorer::RiskEvidence::Depth {
+                    max_impact_depth,
+                    witness_caller,
+                    witness_path,
+                } => {
+                    if let Some(caller) = witness_caller {
+                        let path_str: Vec<String> = witness_path
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "{} ({}:{}:{})",
+                                    format_symbol(&s.caller_id),
+                                    s.call_site_file,
+                                    s.call_site_start_line,
+                                    s.call_site_start_col
+                                )
+                            })
+                            .collect();
+                        writeln!(
+                            out,
+                            "      evidence: max_depth={max_impact_depth}, witness={}, path={}",
+                            format_symbol(caller),
+                            path_str.join(" → ")
+                        )?;
+                    } else {
+                        writeln!(out, "      evidence: max_depth={max_impact_depth}")?;
+                    }
+                }
+                scorer::RiskEvidence::FileChurn {
+                    file,
+                    distinct_commit_count,
+                    window_days,
+                    commits_inspected,
+                    truncated,
+                    churn_status,
+                } => {
+                    writeln!(
+                        out,
+                        "      evidence: {file} commits={distinct_commit_count} window={window_days}d inspected={commits_inspected} truncated={truncated} status={churn_status:?}"
+                    )?;
+                }
+                scorer::RiskEvidence::TestProtection {
+                    has_inline_tests,
+                    associated_integration_test_files,
+                    repo_has_tests,
+                } => {
+                    let assoc = if associated_integration_test_files.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        associated_integration_test_files.join(", ")
+                    };
+                    writeln!(
+                        out,
+                        "      evidence: inline_tests={has_inline_tests}, repo_has_tests={repo_has_tests}, integration_matches={assoc}"
+                    )?;
+                    writeln!(
+                        out,
+                        "      note: static test presence does not establish execution or coverage."
+                    )?;
+                }
+                scorer::RiskEvidence::Unavailable { reason } => {
+                    writeln!(out, "      evidence: unavailable ({reason})")?;
+                }
+            }
+        }
+    }
+
+    let sf = &assessment.summary_facts;
+    writeln!(out, "\nRisk summary facts:")?;
+    writeln!(
+        out,
+        "  matched_changed_functions={} changed_files={} unique_impacted={} max_depth={} unresolved_calls={} skipped_changes={}",
+        sf.matched_changed_function_count,
+        sf.changed_file_count,
+        sf.unique_impacted_function_count,
+        sf.max_impact_depth,
+        sf.unresolved_call_count,
+        sf.skipped_change_count
+    )?;
+
+    let mut all_caveats: Vec<&str> = collection_caveats.iter().map(String::as_str).collect();
+    all_caveats.extend(assessment.caveats.iter().map(String::as_str));
+    if !all_caveats.is_empty() {
+        writeln!(out, "\nRisk caveats:")?;
+        for c in all_caveats {
+            writeln!(out, "  - {c}")?;
+        }
+    }
+
     Ok(())
 }
 
@@ -697,11 +1292,16 @@ mod tests {
         }
 
         fn run_cli(&self, from: &str, to: &str, no_graph: bool) -> String {
+            self.run_cli_flags(from, to, no_graph, false)
+        }
+
+        fn run_cli_flags(&self, from: &str, to: &str, no_graph: bool, no_risk: bool) -> String {
             let cli = Cli {
                 repo: self.path().to_path_buf(),
                 from: from.to_string(),
                 to: to.to_string(),
                 no_graph,
+                no_risk,
             };
             let mut buf = Vec::new();
             run_to_writer(&cli, &mut buf).expect("run_to_writer failed");
@@ -1057,5 +1657,548 @@ mod tests {
         let out = r.run_cli(&base, &target, false);
         assert!(out.contains("No crate roots discovered"), "{out}");
         assert!(out.contains("[CrateNotDiscovered]"), "{out}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3 Step 3c regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn phase3_default_runs_risk_and_includes_all_factors_and_caveats() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn leaf() {}\nfn mid() {\n    leaf();\n}\nfn top() {\n    mid();\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n",
+        );
+        let base = r.commit("base");
+        r.write(
+            "src/lib.rs",
+            "fn leaf() {\n    let _x = 1;\n}\nfn mid() {\n    leaf();\n}\nfn top() {\n    mid();\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n",
+        );
+        let target = r.commit("modify leaf");
+
+        let out = r.run_cli_flags(&base, &target, false, false);
+        assert!(out.contains("=== RISK ASSESSMENT ==="), "{out}");
+        assert!(
+            out.contains(
+                "Risk score is a review-priority heuristic, not a probability that the code contains a bug."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("DependencyFanOut [MeasuredFact] [Available]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Available]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("CodeChurn [MeasuredFact] [Available]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("TestProtection [Heuristic] [Available]"),
+            "{out}"
+        );
+        assert!(out.contains("unique=2, direct=1, indirect=1"), "{out}");
+        assert!(out.contains("max_depth=2"), "{out}");
+        assert!(
+            out.contains("static test presence does not establish execution or coverage"),
+            "{out}"
+        );
+        assert!(out.contains("Risk summary facts:"), "{out}");
+        assert!(out.contains("matched_changed_functions=1"), "{out}");
+        assert!(out.contains("changed_files=1"), "{out}");
+        assert!(out.contains("unique_impacted=2"), "{out}");
+    }
+
+    #[test]
+    fn phase3_no_risk_skips_risk_section_and_no_graph_skips_both() {
+        let r = TestRepo::new();
+        r.write("src/lib.rs", "fn a() {}\nfn b() { a(); }\n");
+        let base = r.commit("base");
+        r.write(
+            "src/lib.rs",
+            "fn a() {\n    let _x = 1;\n}\nfn b() { a(); }\n",
+        );
+        let target = r.commit("modify");
+
+        let no_risk = r.run_cli_flags(&base, &target, false, true);
+        assert!(
+            no_risk.contains("Dependency Graph & Impact Analysis"),
+            "{no_risk}"
+        );
+        assert!(!no_risk.contains("=== RISK ASSESSMENT ==="), "{no_risk}");
+
+        let no_graph = r.run_cli_flags(&base, &target, true, false);
+        assert!(
+            !no_graph.contains("Dependency Graph & Impact Analysis"),
+            "{no_graph}"
+        );
+        assert!(!no_graph.contains("=== RISK ASSESSMENT ==="), "{no_graph}");
+    }
+
+    #[test]
+    fn phase3_fan_out_counts_unique_not_parallel_edges_and_depth_witness_is_deterministic() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn leaf() {}\nfn alpha() {\n    leaf();\n    leaf();\n}\nfn zeta() {\n    leaf();\n}\nfn top_a() {\n    alpha();\n}\nfn top_b() {\n    zeta();\n}\n",
+        );
+        let _base = r.commit("base");
+        r.write(
+            "src/lib.rs",
+            "fn leaf() {\n    let _x = 1;\n}\nfn alpha() {\n    leaf();\n    leaf();\n}\nfn zeta() {\n    leaf();\n}\nfn top_a() {\n    alpha();\n}\nfn top_b() {\n    zeta();\n}\n",
+        );
+        let target = r.commit("modify");
+
+        let bundle = graph::build_graph(r.path(), &target).unwrap();
+        let cref = impact::ChangedFunctionRef {
+            fn_name: "leaf".into(),
+            file: "src/lib.rs".into(),
+            start_line: 1,
+            end_line: 3,
+            side: impact::DiffSide::New,
+        };
+        let imp = impact::find_impacted(&bundle, &[cref]);
+
+        let fan_out = collect_fan_out_signal(&imp);
+        assert_eq!(fan_out.unique_impacted_count, 4);
+        assert_eq!(fan_out.direct_impacted_count, 2); // alpha, zeta
+        assert_eq!(fan_out.indirect_impacted_count, 2); // top_a, top_b
+
+        let depth = collect_depth_signal(&imp);
+        assert_eq!(depth.max_impact_depth, 2);
+        // Tie at depth 2 between top_a and top_b -> smallest SymbolId (top_a) wins.
+        assert_eq!(depth.witness_caller.unwrap().fn_name, "top_a");
+    }
+
+    #[test]
+    fn phase3_churn_failure_becomes_unavailable_without_crashing() {
+        let r = TestRepo::new();
+        r.write("src/lib.rs", "fn a() {}\n");
+        let _ = r.commit("base");
+        let files: BTreeSet<String> = ["src/lib.rs".to_string()].into_iter().collect();
+
+        let (churn, note) = collect_churn_signal(r.path(), "no-such-ref", &files);
+        assert!(churn.is_none());
+        assert!(note.unwrap().contains("failed"));
+    }
+
+    #[test]
+    fn phase3_test_discovery_failure_distinct_from_no_tests() {
+        let r = TestRepo::new();
+        r.write("src/lib.rs", "fn lonely() {}\n");
+        let base = r.commit("base");
+        let rs_files = vec!["src/lib.rs".to_string()];
+        let target_files: BTreeSet<String> = ["src/lib.rs".to_string()].into_iter().collect();
+        let fn_names: BTreeSet<String> = ["lonely".to_string()].into_iter().collect();
+
+        // Failure case (bad ref): returns None (Unavailable), NOT Some(repo_has_tests=false).
+        let (fail_sig, fail_note) = collect_test_protection_signal(
+            r.path(),
+            "missing-ref",
+            &rs_files,
+            &target_files,
+            &fn_names,
+        );
+        assert!(fail_sig.is_none());
+        assert!(fail_note.unwrap().contains("failed"));
+
+        // Valid repo with zero detectable tests: returns Some with repo_has_tests = false.
+        let (ok_sig, ok_note) =
+            collect_test_protection_signal(r.path(), &base, &rs_files, &target_files, &fn_names);
+        assert!(ok_note.is_none());
+        let sig = ok_sig.unwrap();
+        assert!(!sig.repo_has_tests);
+        assert!(!sig.has_inline_tests);
+        assert!(sig.associated_integration_test_files.is_empty());
+    }
+
+    #[test]
+    fn phase3_integration_test_association_uses_identifier_tokens() {
+        let r = TestRepo::new();
+        r.write("src/invoice.rs", "pub fn invoice() {}\n");
+        r.write("src/lib.rs", "pub mod invoice;\n");
+        r.write(
+            "tests/real_match.rs",
+            "#[test]\nfn calls_it() { invoice(); }\n",
+        );
+        r.write(
+            "tests/substring_only.rs",
+            "// invoice\n#[test]\nfn other() { let _s = \"invoice\"; let invoice_item = 1; let _ = invoice_item; }\n",
+        );
+        let target = r.commit("init");
+
+        let rs_files = git::list_rs_files(r.path(), &target).unwrap();
+        let target_files: BTreeSet<String> = ["src/invoice.rs".to_string()].into_iter().collect();
+        let fn_names: BTreeSet<String> = ["invoice".to_string()].into_iter().collect();
+
+        let (sig, note) =
+            collect_test_protection_signal(r.path(), &target, &rs_files, &target_files, &fn_names);
+        assert!(note.is_none());
+        let sig = sig.unwrap();
+        assert!(sig.repo_has_tests);
+        assert_eq!(
+            sig.associated_integration_test_files,
+            vec!["tests/real_match.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn phase3_partial_churn_excluded_in_cli_report() {
+        let mut files: BTreeMap<String, usize> = BTreeMap::new();
+        files.insert("src/lib.rs".into(), 5);
+        let signals = scorer::ScoringSignals {
+            fan_out: Some(scorer::FanOutSignal {
+                unique_impacted_count: 0,
+                direct_impacted_count: 0,
+                indirect_impacted_count: 0,
+            }),
+            depth: Some(scorer::DepthSignal {
+                max_impact_depth: 0,
+                witness_caller: None,
+                witness_path: Vec::new(),
+            }),
+            churn: Some(scorer::ChurnSignal {
+                files: files
+                    .into_iter()
+                    .map(|(file, distinct_commit_count)| scorer::FileChurnEntry {
+                        file,
+                        distinct_commit_count,
+                    })
+                    .collect(),
+                window_days: 90,
+                commits_inspected: 500,
+                truncated: true,
+                status: git::ChurnStatus::Partial,
+            }),
+            test_protection: Some(scorer::TestProtectionSignal {
+                has_inline_tests: true,
+                associated_integration_test_files: Vec::new(),
+                repo_has_tests: true,
+            }),
+            summary_facts: scorer::RiskSummaryFacts {
+                matched_changed_function_count: 1,
+                changed_file_count: 1,
+                unique_impacted_function_count: 0,
+                max_impact_depth: 0,
+                unresolved_call_count: 0,
+                skipped_change_count: 0,
+            },
+        };
+        let assessment = scorer::score_from_signals(&signals);
+        let mut buf = Vec::new();
+        print_risk_assessment(&assessment, &[], &mut buf).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(
+            out.contains(
+                "CodeChurn [MeasuredFact] [Partial] base_weight=25 normalized=n/a contribution=n/a"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Data completeness: 75%"), "{out}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 3c targeted fix tests: unmeasurable vs measured-zero impact
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn phase3_all_skipped_crate_not_discovered_marks_impact_unavailable() {
+        let r = TestRepo::new();
+        r.write("math.rs", "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n");
+        let base = r.commit("base");
+
+        r.write(
+            "math.rs",
+            "fn add(a: i32, b: i32) -> i32 {\n    a + b + 1\n}\n",
+        );
+        let target = r.commit("modify math");
+
+        let out = r.run_cli_flags(&base, &target, false, false);
+        assert!(
+            out.contains("DependencyFanOut [MeasuredFact] [Unavailable] base_weight=35 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Unavailable] base_weight=25 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        // Independent evidence remains evaluated and available.
+        assert!(
+            out.contains("CodeChurn [MeasuredFact] [Available]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("TestProtection [Heuristic] [Available]"),
+            "{out}"
+        );
+        // Completeness excludes fan-out (35) and depth (25) -> 40%.
+        assert!(out.contains("Data completeness: 40%"), "{out}");
+        assert!(out.contains("matched_changed_functions=0"), "{out}");
+        assert!(out.contains("skipped_changes=2"), "{out}");
+        assert!(
+            out.contains("crate/graph discovery skipped the relevant changes"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn phase3_matched_fn_with_no_callers_keeps_zero_as_available() {
+        let r = TestRepo::new();
+        r.write("src/lib.rs", "fn isolated() -> i32 {\n    1\n}\n");
+        let base = r.commit("base");
+
+        r.write("src/lib.rs", "fn isolated() -> i32 {\n    2\n}\n");
+        let target = r.commit("modify isolated");
+
+        let out = r.run_cli_flags(&base, &target, false, false);
+        assert!(
+            out.contains("DependencyFanOut [MeasuredFact] [Available] base_weight=35 normalized=0/100 contribution=0"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Available] base_weight=25 normalized=0/100 contribution=0"),
+            "{out}"
+        );
+        assert!(out.contains("Data completeness: 100%"), "{out}");
+        assert!(out.contains("matched_changed_functions=1"), "{out}");
+        assert!(out.contains("unique_impacted=0 max_depth=0"), "{out}");
+    }
+
+    #[test]
+    fn phase3_matched_fn_with_callers_preserves_fan_out_and_depth() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn leaf() {}\nfn mid() {\n    leaf();\n}\nfn top() {\n    mid();\n}\n",
+        );
+        let base = r.commit("base");
+
+        r.write(
+            "src/lib.rs",
+            "fn leaf() {\n    let _x = 1;\n}\nfn mid() {\n    leaf();\n}\nfn top() {\n    mid();\n}\n",
+        );
+        let target = r.commit("modify leaf");
+
+        let out = r.run_cli_flags(&base, &target, false, false);
+        assert!(
+            out.contains(
+                "DependencyFanOut [MeasuredFact] [Available] base_weight=35 normalized=20/100"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Available] base_weight=25 normalized=40/100"),
+            "{out}"
+        );
+        assert!(out.contains("unique_impacted=2 max_depth=2"), "{out}");
+        assert!(out.contains("Data completeness: 100%"), "{out}");
+    }
+
+    #[test]
+    fn phase3_mixed_matched_and_skipped_preserves_both() {
+        let r = TestRepo::new();
+        r.write(
+            "src/lib.rs",
+            "fn kept() -> i32 {\n    1\n}\nfn caller() -> i32 {\n    kept()\n}\nfn gone() {}\n",
+        );
+        let base = r.commit("base");
+
+        r.write(
+            "src/lib.rs",
+            "fn kept() -> i32 {\n    2\n}\nfn caller() -> i32 {\n    kept()\n}\n",
+        );
+        let target = r.commit("modify kept and delete gone");
+
+        let out = r.run_cli_flags(&base, &target, false, false);
+        assert!(
+            out.contains("DependencyFanOut [MeasuredFact] [Available]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Available]"),
+            "{out}"
+        );
+        assert!(out.contains("matched_changed_functions=1"), "{out}");
+        assert!(out.contains("unique_impacted=1 max_depth=1"), "{out}");
+        assert!(out.contains("skipped_changes=2"), "{out}");
+        assert!(
+            out.contains("2 skipped change(s) have no target-graph match"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn phase3_ambiguous_match_only_marks_impact_unavailable() {
+        let r = TestRepo::new();
+        r.write("src/lib.rs", "fn dup() {}\nfn dup() {}\n");
+        let target = r.commit("init");
+        let rs_files = git::list_rs_files(r.path(), &target).unwrap();
+        let bundle = graph::build_graph(r.path(), &target).unwrap();
+
+        let cref = impact::ChangedFunctionRef {
+            fn_name: "dup".into(),
+            file: "src/lib.rs".into(),
+            start_line: 99,
+            end_line: 101,
+            side: impact::DiffSide::New,
+        };
+        let match_entries = vec![(&cref, impact::match_changed_ref(&bundle, &cref))];
+        let impact_result = impact::find_impacted(&bundle, std::slice::from_ref(&cref));
+        assert_eq!(impact_result.skipped_changed.len(), 1);
+        assert_eq!(
+            impact_result.skipped_changed[0].reason,
+            impact::SkippedReason::AmbiguousMatch
+        );
+
+        let cli = Cli {
+            repo: r.path().to_path_buf(),
+            from: target.clone(),
+            to: target,
+            no_graph: false,
+            no_risk: false,
+        };
+        let summaries = vec![FileChangeSummary {
+            file_diff: git::FileDiff {
+                old_path: "src/lib.rs".into(),
+                new_path: "src/lib.rs".into(),
+                status: git::DiffStatus::Modified,
+                old_ranges: Vec::new(),
+                new_ranges: Vec::new(),
+            },
+            old_changed: Vec::new(),
+            new_changed: Vec::new(),
+        }];
+
+        let mut buf = Vec::new();
+        run_phase3_risk(
+            &cli,
+            &summaries,
+            &rs_files,
+            &match_entries,
+            &impact_result,
+            &impact_result.skipped_changed,
+            &mut buf,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+
+        assert!(
+            out.contains("DependencyFanOut [MeasuredFact] [Unavailable] base_weight=35 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Unavailable] base_weight=25 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        assert!(out.contains("Data completeness: 40%"), "{out}");
+        assert!(out.contains("matched_changed_functions=0"), "{out}");
+        assert!(out.contains("skipped_changes=1"), "{out}");
+        assert!(out.contains("all changed items were skipped"), "{out}");
+    }
+
+    #[test]
+    fn phase3_file_deleted_only_marks_impact_unavailable() {
+        let r = TestRepo::new();
+        r.write("src/lib.rs", "mod old;\n");
+        r.write("src/old.rs", "pub fn removed() {}\n");
+        let base = r.commit("base");
+
+        r.write("src/lib.rs", "mod old;\n");
+        r.remove("src/old.rs");
+        let target = r.commit("delete file");
+
+        // Keep only the deleted file change so matched_ids is empty and only FileDeleted is skipped.
+        let cli = Cli {
+            repo: r.path().to_path_buf(),
+            from: base.clone(),
+            to: target.clone(),
+            no_graph: false,
+            no_risk: false,
+        };
+        let rs_files = git::list_rs_files(r.path(), &target).unwrap();
+        let bundle = graph::build_graph(r.path(), &target).unwrap();
+        let impact_result = impact::find_impacted(&bundle, &[]);
+        let skipped = vec![impact::SkippedChanged {
+            fn_name: "removed".into(),
+            file: "src/old.rs".into(),
+            side: impact::DiffSide::Old,
+            reason: impact::SkippedReason::FileDeleted,
+            candidates: Vec::new(),
+        }];
+        let summaries = vec![FileChangeSummary {
+            file_diff: git::FileDiff {
+                old_path: "src/old.rs".into(),
+                new_path: String::new(),
+                status: git::DiffStatus::Deleted,
+                old_ranges: Vec::new(),
+                new_ranges: Vec::new(),
+            },
+            old_changed: Vec::new(),
+            new_changed: Vec::new(),
+        }];
+
+        let mut buf = Vec::new();
+        run_phase3_risk(
+            &cli,
+            &summaries,
+            &rs_files,
+            &[],
+            &impact_result,
+            &skipped,
+            &mut buf,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+
+        assert!(
+            out.contains("DependencyFanOut [MeasuredFact] [Unavailable] base_weight=35 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Unavailable] base_weight=25 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        // No target files for churn/test protection -> all 4 unavailable -> Unknown, 0%.
+        assert!(out.contains("Overall score: Unknown"), "{out}");
+        assert!(out.contains("Risk level: Unknown"), "{out}");
+        assert!(out.contains("Data completeness: 0%"), "{out}");
+        assert!(out.contains("matched_changed_functions=0"), "{out}");
+        assert!(out.contains("skipped_changes=1"), "{out}");
+    }
+
+    #[test]
+    fn phase3_function_deleted_or_moved_only_marks_impact_unavailable() {
+        let r = TestRepo::new();
+        r.write("src/lib.rs", "fn keep() {}\nfn gone() {}\n");
+        let base = r.commit("base");
+
+        r.write("src/lib.rs", "fn keep() {}\n");
+        let target = r.commit("delete gone");
+
+        let out = r.run_cli_flags(&base, &target, false, false);
+        assert!(
+            out.contains("DependencyFanOut [MeasuredFact] [Unavailable] base_weight=35 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ImpactDepth [MeasuredFact] [Unavailable] base_weight=25 normalized=n/a contribution=n/a"),
+            "{out}"
+        );
+        assert!(
+            out.contains("CodeChurn [MeasuredFact] [Available]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("TestProtection [Heuristic] [Available]"),
+            "{out}"
+        );
+        assert!(out.contains("Data completeness: 40%"), "{out}");
+        assert!(out.contains("matched_changed_functions=0"), "{out}");
+        assert!(out.contains("skipped_changes=1"), "{out}");
+        assert!(out.contains("all changed items were skipped"), "{out}");
     }
 }

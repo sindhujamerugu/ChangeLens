@@ -315,6 +315,275 @@ pub fn list_rs_files(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
     Ok(collected.into_iter().collect())
 }
 
+/// Default lookback window (days) for deterministic file-level churn scans.
+pub const DEFAULT_CHURN_WINDOW_DAYS: u32 = 90;
+
+/// Default maximum number of commits inspected during a churn scan.
+pub const DEFAULT_CHURN_MAX_COMMITS: usize = 500;
+
+/// Completeness status of a file-level Git churn report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChurnStatus {
+    /// Complete first-parent scan covering the requested window.
+    Complete,
+    /// Traversal stopped early at `max_commits` or a shallow history boundary.
+    Partial,
+    /// Insufficient history (e.g. single-commit repository) to report churn reliably.
+    InsufficientHistory,
+}
+
+/// Deterministic file-level commit churn report anchored to a target commit.
+///
+/// Counts distinct commits touching each requested file within
+/// `[target_timestamp - window_days * 86_400, target_timestamp]` along the
+/// target commit's first-parent history.
+///
+/// # Limitations
+/// - File-level only (no function-level historical identity).
+/// - Does not follow file renames across commits; a rename starts fresh history
+///   at the destination path.
+/// - First-parent traversal does not expand individual side-branch commits
+///   merged via merge commits.
+/// - When `max_commits` is reached or the repository is shallow, the report is
+///   marked `ChurnStatus::Partial` rather than claiming complete coverage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChurnReport {
+    /// Resolved OID of `target_ref` peeled to a commit.
+    pub target_commit_oid: String,
+    /// Target commit timestamp in UTC Unix seconds.
+    pub target_timestamp: i64,
+    /// Requested lookback window in days.
+    pub window_days: u32,
+    /// Configured upper bound on inspected commits.
+    pub max_commits: usize,
+    /// Total number of first-parent commits visited (including the target commit,
+    /// out-of-window commits, and future-dated commits) up to `max_commits`.
+    pub commits_inspected: usize,
+    /// True if `max_commits` or a shallow boundary truncated the window.
+    pub truncated_by_limit: bool,
+    /// True if the repository is a shallow clone.
+    pub is_shallow: bool,
+    /// Completeness status of the report.
+    pub status: ChurnStatus,
+    /// Distinct commit counts per requested file, or `None` when evidence is
+    /// unavailable/insufficient (never invents zero counts for missing history).
+    pub file_commit_counts: Option<BTreeMap<String, usize>>,
+}
+
+/// Enumerate all committed Rust test files under any `tests/` directory at
+/// `ref_name`.
+///
+/// Returns a lexicographically sorted, deduplicated `Vec<String>` of
+/// repo-relative, forward-slash-separated paths.
+///
+/// Reads strictly from the committed Git tree — never from the working tree.
+/// Does not alter `list_rs_files()`.
+pub fn list_test_rs_files(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+
+    let tree = resolve_tree(&repo, ref_name)
+        .with_context(|| format!("Could not resolve ref '{ref_name}' to a tree"))?;
+
+    let mut collected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return git2::TreeWalkResult::Ok;
+        }
+
+        let name = match entry.name() {
+            Some(n) => n,
+            None => return git2::TreeWalkResult::Ok,
+        };
+
+        let path = format!("{prefix}{name}");
+        if path.ends_with(".rs") && path_is_under_tests_dir(&path) {
+            collected.insert(path);
+        }
+
+        git2::TreeWalkResult::Ok
+    })
+    .with_context(|| format!("Failed to walk tree at '{ref_name}'"))?;
+
+    Ok(collected.into_iter().collect())
+}
+
+/// Compute deterministic file-level commit churn for `target_files` anchored
+/// to `target_ref`'s commit timestamp.
+///
+/// Reuses a single `git2::Repository` handle across the entire walk and reads
+/// strictly from committed Git trees.
+pub fn compute_file_churn(
+    repo_path: &Path,
+    target_ref: &str,
+    target_files: &[String],
+    window_days: u32,
+    max_commits: usize,
+) -> Result<FileChurnReport> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+
+    let target_obj = repo
+        .revparse_single(target_ref)
+        .with_context(|| format!("Git ref '{target_ref}' does not exist in this repository"))?;
+    let target_commit = target_obj
+        .peel_to_commit()
+        .with_context(|| format!("Git ref '{target_ref}' could not be peeled to a commit"))?;
+
+    let target_commit_oid = target_commit.id().to_string();
+    let target_timestamp = target_commit.time().seconds();
+    let window_secs = i64::from(window_days).saturating_mul(86_400);
+    let window_start = target_timestamp.saturating_sub(window_secs);
+    let is_shallow = repo.is_shallow();
+
+    let requested: std::collections::BTreeSet<String> = target_files.iter().cloned().collect();
+
+    if max_commits == 0 {
+        return Ok(FileChurnReport {
+            target_commit_oid,
+            target_timestamp,
+            window_days,
+            max_commits,
+            commits_inspected: 0,
+            truncated_by_limit: true,
+            is_shallow,
+            status: ChurnStatus::Partial,
+            file_commit_counts: None,
+        });
+    }
+
+    let mut counts: BTreeMap<String, usize> = requested.iter().map(|f| (f.clone(), 0)).collect();
+
+    let mut revwalk = repo
+        .revwalk()
+        .context("Failed to initialize Git revision walker")?;
+    revwalk
+        .set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+        .context("Failed to configure revision walker sorting")?;
+    revwalk
+        .simplify_first_parent()
+        .context("Failed to enable first-parent revision walking")?;
+    revwalk
+        .push(target_commit.id())
+        .with_context(|| format!("Failed to seed revwalk at '{target_ref}'"))?;
+
+    let mut commits_inspected: usize = 0;
+    let mut truncated_by_limit = false;
+    let mut reached_true_root = false;
+
+    for oid_res in revwalk {
+        if commits_inspected >= max_commits {
+            // Another first-parent commit exists beyond the inspection limit.
+            truncated_by_limit = true;
+            break;
+        }
+
+        let oid = oid_res.context("Failed to read commit OID during churn walk")?;
+        let commit = repo
+            .find_commit(oid)
+            .with_context(|| format!("Failed to load commit '{oid}'"))?;
+        commits_inspected += 1;
+
+        if commit.parent_count() == 0 && !is_shallow {
+            reached_true_root = true;
+        }
+
+        let commit_ts = commit.time().seconds();
+        // Do not break early on older timestamps: an ancestor commit can carry
+        // a newer timestamp (clock skew, rebase, or cherry-pick). Only count
+        // commits that fall inside [window_start, target_timestamp].
+        if commit_ts < window_start || commit_ts > target_timestamp {
+            continue;
+        }
+
+        if !requested.is_empty() {
+            let commit_tree = commit
+                .tree()
+                .with_context(|| format!("Failed to load tree for commit '{oid}'"))?;
+            let parent_tree = if commit.parent_count() > 0 {
+                Some(
+                    commit
+                        .parent(0)
+                        .with_context(|| format!("Failed to load first parent of '{oid}'"))?
+                        .tree()
+                        .with_context(|| {
+                            format!("Failed to load tree for first parent of '{oid}'")
+                        })?,
+                )
+            } else {
+                None
+            };
+
+            let diff = repo
+                .diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), None)
+                .with_context(|| format!("Failed to diff commit '{oid}' against parent"))?;
+
+            let touched: RefCell<std::collections::BTreeSet<String>> =
+                RefCell::new(std::collections::BTreeSet::new());
+
+            diff.foreach(
+                &mut |delta, _progress| {
+                    let (old_path, new_path) = paths_from_delta(&delta);
+                    let mut set = touched.borrow_mut();
+                    if !old_path.is_empty() && requested.contains(&old_path) {
+                        set.insert(old_path);
+                    }
+                    if !new_path.is_empty() && requested.contains(&new_path) {
+                        set.insert(new_path);
+                    }
+                    true
+                },
+                None,
+                None,
+                None,
+            )
+            .with_context(|| format!("Failed to iterate diff deltas for commit '{oid}'"))?;
+
+            for path in touched.into_inner() {
+                if let Some(count) = counts.get_mut(&path) {
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    if is_shallow {
+        // A shallow repository cannot prove complete first-parent history,
+        // even if an older timestamp was encountered before the boundary.
+        truncated_by_limit = true;
+    }
+
+    let (status, file_commit_counts) = if truncated_by_limit || !reached_true_root {
+        let counts_opt = if commits_inspected == 0 {
+            None
+        } else {
+            Some(counts)
+        };
+        (ChurnStatus::Partial, counts_opt)
+    } else {
+        (ChurnStatus::Complete, Some(counts))
+    };
+
+    Ok(FileChurnReport {
+        target_commit_oid,
+        target_timestamp,
+        window_days,
+        max_commits,
+        commits_inspected,
+        truncated_by_limit,
+        is_shallow,
+        status,
+        file_commit_counts,
+    })
+}
+
+/// Returns `true` if any directory component (excluding the filename) is
+/// exactly `"tests"`.
+fn path_is_under_tests_dir(path: &str) -> bool {
+    path.split('/').rev().skip(1).any(|c| c == "tests")
+}
+
 /// Returns `true` if any `/`-separated component of `path` is exactly one of
 /// the excluded directory names: `tests`, `examples`, or `benches`.
 ///
@@ -861,5 +1130,345 @@ mod tests {
             !result.contains(&"benches/perf.rs".to_string()),
             "benches/perf.rs must be excluded: {result:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3 Step 3a tests: list_test_rs_files & compute_file_churn
+    // -----------------------------------------------------------------------
+
+    fn commit_at(repo: &git2::Repository, message: &str, timestamp_secs: i64) -> git2::Oid {
+        let sig =
+            git2::Signature::new("Test", "test@test.com", &git2::Time::new(timestamp_secs, 0))
+                .unwrap();
+        let tree_oid = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let parent_commits: Vec<git2::Commit> = repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .map(|c| vec![c])
+            .unwrap_or_default();
+        let parent_refs: Vec<&git2::Commit> = parent_commits.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
+            .unwrap()
+    }
+
+    #[test]
+    fn list_test_rs_files_sorted_and_nested() {
+        let (repo, root) = make_repo();
+
+        write_file(&repo, &root, "src/lib.rs", "fn lib() {}");
+        write_file(&repo, &root, "src/tests.rs", "// file named tests.rs");
+        write_file(&repo, &root, "src/testing/mod.rs", "fn t() {}");
+        write_file(&repo, &root, "tests/z_last.rs", "#[test] fn z() {}");
+        write_file(&repo, &root, "tests/a_first.rs", "#[test] fn a() {}");
+        write_file(&repo, &root, "tests/common/helpers.rs", "pub fn h() {}");
+        write_file(&repo, &root, "tests/notes.txt", "not rust");
+        write_file(
+            &repo,
+            &root,
+            "crates/api/tests/http.rs",
+            "#[test] fn h() {}",
+        );
+        write_file(&repo, &root, "src/tests/inline_helper.rs", "fn ih() {}");
+        commit(&repo, "layout");
+
+        let found = list_test_rs_files(&root, "HEAD").unwrap();
+        assert_eq!(
+            found,
+            vec![
+                "crates/api/tests/http.rs",
+                "src/tests/inline_helper.rs",
+                "tests/a_first.rs",
+                "tests/common/helpers.rs",
+                "tests/z_last.rs",
+            ]
+        );
+
+        // Existing list_rs_files behavior remains completely unchanged.
+        let non_tests = list_rs_files(&root, "HEAD").unwrap();
+        assert!(non_tests.contains(&"src/lib.rs".to_string()));
+        assert!(non_tests.contains(&"src/tests.rs".to_string()));
+        assert!(non_tests.contains(&"src/testing/mod.rs".to_string()));
+        assert!(
+            !non_tests
+                .iter()
+                .any(|p| p.contains("/tests/") || p.starts_with("tests/"))
+        );
+    }
+
+    #[test]
+    fn list_test_rs_files_ignores_working_tree() {
+        let (repo, root) = make_repo();
+        write_file(&repo, &root, "tests/committed.rs", "#[test] fn c() {}");
+        commit(&repo, "init");
+
+        // Uncommitted test file on disk must not appear.
+        std::fs::write(root.join("tests/uncommitted.rs"), "#[test] fn u() {}").unwrap();
+        std::fs::remove_file(root.join("tests/committed.rs")).unwrap();
+
+        let found = list_test_rs_files(&root, "HEAD").unwrap();
+        assert_eq!(found, vec!["tests/committed.rs"]);
+    }
+
+    #[test]
+    fn churn_counts_inside_and_outside_90_day_window() {
+        let (repo, root) = make_repo();
+        let day = 86_400_i64;
+        let base_ts = 1_700_000_000_i64;
+
+        // Outside 90-day window (120d and 95d ago).
+        write_file(&repo, &root, "src/lib.rs", "fn v1() {}\n");
+        write_file(&repo, &root, "src/quiet.rs", "fn q() {}\n");
+        commit_at(&repo, "c1", base_ts - 120 * day);
+
+        write_file(&repo, &root, "src/lib.rs", "fn v2() {}\n");
+        commit_at(&repo, "c2", base_ts - 95 * day);
+
+        // Inside 90-day window (90d exact boundary, 30d ago, target at 0d).
+        write_file(&repo, &root, "src/lib.rs", "fn v3() {}\n");
+        commit_at(&repo, "c3", base_ts - 90 * day);
+
+        write_file(&repo, &root, "src/lib.rs", "fn v4() {}\n");
+        commit_at(&repo, "c4", base_ts - 30 * day);
+
+        write_file(&repo, &root, "src/other.rs", "fn o() {}\n");
+        commit_at(&repo, "c5", base_ts);
+
+        let targets = vec![
+            "src/lib.rs".to_string(),
+            "src/other.rs".to_string(),
+            "src/quiet.rs".to_string(),
+        ];
+        let r1 = compute_file_churn(&root, "HEAD", &targets, 90, 500).unwrap();
+        let r2 = compute_file_churn(&root, "HEAD", &targets, 90, 500).unwrap();
+
+        assert_eq!(r1, r2, "churn report must be deterministic");
+        assert_eq!(r1.target_timestamp, base_ts);
+        assert_eq!(r1.window_days, 90);
+        // All 5 first-parent commits are visited so non-monotonic ancestors cannot be missed.
+        assert_eq!(r1.commits_inspected, 5);
+        assert!(!r1.truncated_by_limit);
+        assert_eq!(r1.status, ChurnStatus::Complete);
+
+        let counts = r1.file_commit_counts.unwrap();
+        assert_eq!(counts["src/lib.rs"], 2);
+        assert_eq!(counts["src/other.rs"], 1);
+        assert_eq!(counts["src/quiet.rs"], 0);
+    }
+
+    #[test]
+    fn churn_initial_commit_is_complete_history() {
+        let (repo, root) = make_repo();
+        write_file(&repo, &root, "src/lib.rs", "fn only() {}\n");
+        commit_at(&repo, "initial", 1_700_000_000);
+
+        let report =
+            compute_file_churn(&root, "HEAD", &["src/lib.rs".to_string()], 90, 500).unwrap();
+        assert_eq!(report.commits_inspected, 1);
+        assert!(!report.truncated_by_limit);
+        assert_eq!(report.status, ChurnStatus::Complete);
+        let counts = report.file_commit_counts.unwrap();
+        assert_eq!(counts["src/lib.rs"], 1);
+    }
+
+    #[test]
+    fn churn_non_monotonic_timestamps_do_not_drop_ancestor() {
+        let (repo, root) = make_repo();
+        let day = 86_400_i64;
+        let base_ts = 1_700_000_000_i64;
+
+        // C1 (root, T-10d) modifies src/lib.rs (inside window).
+        write_file(&repo, &root, "src/lib.rs", "fn v1() {}\n");
+        commit_at(&repo, "c1", base_ts - 10 * day);
+
+        // C2 (child, T-100d) modifies another file (outside window, out-of-order timestamp).
+        write_file(&repo, &root, "src/other.rs", "fn o() {}\n");
+        commit_at(&repo, "c2", base_ts - 100 * day);
+
+        // C3 (target, T) modifies src/lib.rs (inside window).
+        write_file(&repo, &root, "src/lib.rs", "fn v2() {}\n");
+        commit_at(&repo, "c3", base_ts);
+
+        let report =
+            compute_file_churn(&root, "HEAD", &["src/lib.rs".to_string()], 90, 500).unwrap();
+        assert_eq!(report.commits_inspected, 3);
+        assert!(!report.truncated_by_limit);
+        assert_eq!(report.status, ChurnStatus::Complete);
+        assert_eq!(report.file_commit_counts.unwrap()["src/lib.rs"], 2);
+    }
+
+    #[test]
+    fn churn_future_dated_ancestor_consumes_budget_without_counting() {
+        let (repo, root) = make_repo();
+        let day = 86_400_i64;
+        let base_ts = 1_700_000_000_i64;
+
+        // C1 (root, T-10d) modifies src/lib.rs.
+        write_file(&repo, &root, "src/lib.rs", "fn v1() {}\n");
+        commit_at(&repo, "c1", base_ts - 10 * day);
+
+        // C2 (future-dated T+5d) modifies src/lib.rs.
+        write_file(&repo, &root, "src/lib.rs", "fn future() {}\n");
+        commit_at(&repo, "c2", base_ts + 5 * day);
+
+        // C3 (target, T) modifies src/other.rs.
+        write_file(&repo, &root, "src/other.rs", "fn o() {}\n");
+        commit_at(&repo, "c3", base_ts);
+
+        // With max_commits = 2: C3 and C2 consume the budget, C1 remains -> Partial,
+        // and future-dated C2 must NOT be counted in src/lib.rs churn.
+        let capped = compute_file_churn(
+            &root,
+            "HEAD",
+            &["src/lib.rs".to_string(), "src/other.rs".to_string()],
+            90,
+            2,
+        )
+        .unwrap();
+        assert_eq!(capped.commits_inspected, 2);
+        assert!(capped.truncated_by_limit);
+        assert_eq!(capped.status, ChurnStatus::Partial);
+        let counts = capped.file_commit_counts.unwrap();
+        assert_eq!(counts["src/lib.rs"], 0);
+        assert_eq!(counts["src/other.rs"], 1);
+    }
+
+    #[test]
+    fn churn_exact_max_commits_boundary() {
+        let (repo, root) = make_repo();
+        let base_ts = 1_700_000_000_i64;
+
+        for i in 0..5 {
+            write_file(&repo, &root, "src/lib.rs", &format!("fn v{i}() {{}}\n"));
+            commit_at(&repo, &format!("c{i}"), base_ts - (5 - i) * 60);
+        }
+
+        // Exactly 5 commits with no further parent -> Complete.
+        let exact = compute_file_churn(&root, "HEAD", &["src/lib.rs".to_string()], 90, 5).unwrap();
+        assert_eq!(exact.commits_inspected, 5);
+        assert!(!exact.truncated_by_limit);
+        assert_eq!(exact.status, ChurnStatus::Complete);
+        assert_eq!(exact.file_commit_counts.unwrap()["src/lib.rs"], 5);
+
+        // Add a 6th commit: max_commits = 5 now leaves a parent remaining -> Partial.
+        write_file(&repo, &root, "src/lib.rs", "fn v5() {}\n");
+        commit_at(&repo, "c5", base_ts);
+
+        let over = compute_file_churn(&root, "HEAD", &["src/lib.rs".to_string()], 90, 5).unwrap();
+        assert_eq!(over.commits_inspected, 5);
+        assert!(over.truncated_by_limit);
+        assert_eq!(over.status, ChurnStatus::Partial);
+        assert_eq!(over.file_commit_counts.unwrap()["src/lib.rs"], 5);
+    }
+
+    #[test]
+    fn churn_counts_root_commit_file_creation_in_two_commit_repo() {
+        let (repo, root) = make_repo();
+        let base_ts = 1_700_000_000_i64;
+
+        write_file(&repo, &root, "src/a.rs", "fn a() {}\n");
+        commit_at(&repo, "root", base_ts - 60);
+
+        write_file(&repo, &root, "src/b.rs", "fn b() {}\n");
+        commit_at(&repo, "second", base_ts);
+
+        let report = compute_file_churn(
+            &root,
+            "HEAD",
+            &["src/a.rs".to_string(), "src/b.rs".to_string()],
+            90,
+            500,
+        )
+        .unwrap();
+        assert_eq!(report.commits_inspected, 2);
+        assert_eq!(report.status, ChurnStatus::Complete);
+        let counts = report.file_commit_counts.unwrap();
+        assert_eq!(counts["src/a.rs"], 1);
+        assert_eq!(counts["src/b.rs"], 1);
+    }
+
+    #[test]
+    fn churn_zero_max_commits_returns_partial_without_counts() {
+        let (repo, root) = make_repo();
+        write_file(&repo, &root, "src/lib.rs", "fn a() {}\n");
+        commit_at(&repo, "root", 1_700_000_000);
+
+        let report = compute_file_churn(&root, "HEAD", &["src/lib.rs".to_string()], 90, 0).unwrap();
+        assert_eq!(report.commits_inspected, 0);
+        assert!(report.truncated_by_limit);
+        assert_eq!(report.status, ChurnStatus::Partial);
+        assert!(report.file_commit_counts.is_none());
+    }
+
+    #[test]
+    fn churn_truncates_at_500_commit_limit() {
+        let (repo, root) = make_repo();
+        let base_ts = 1_700_000_000_i64;
+        // 505 commits all within the last 90 days (10s apart).
+        for i in 0..505 {
+            write_file(&repo, &root, "src/hot.rs", &format!("fn v{i}() {{}}\n"));
+            commit_at(&repo, &format!("c{i}"), base_ts - (505 - i) * 10);
+        }
+
+        let report = compute_file_churn(
+            &root,
+            "HEAD",
+            &["src/hot.rs".to_string()],
+            DEFAULT_CHURN_WINDOW_DAYS,
+            DEFAULT_CHURN_MAX_COMMITS,
+        )
+        .unwrap();
+
+        assert_eq!(report.commits_inspected, 500);
+        assert!(report.truncated_by_limit);
+        assert_eq!(report.status, ChurnStatus::Partial);
+        let counts = report.file_commit_counts.unwrap();
+        assert_eq!(counts["src/hot.rs"], 500);
+    }
+
+    #[test]
+    fn churn_rename_resets_history_documented_limitation() {
+        let (repo, root) = make_repo();
+        let day = 86_400_i64;
+        let base_ts = 1_700_000_000_i64;
+
+        write_file(&repo, &root, "src/old.rs", "fn a() {}\n");
+        commit_at(&repo, "add old", base_ts - 20 * day);
+
+        write_file(&repo, &root, "src/old.rs", "fn a() { let _x = 1; }\n");
+        commit_at(&repo, "edit old", base_ts - 10 * day);
+
+        std::fs::rename(root.join("src/old.rs"), root.join("src/new.rs")).unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.remove_path(Path::new("src/old.rs")).unwrap();
+        idx.add_path(Path::new("src/new.rs")).unwrap();
+        idx.write().unwrap();
+        commit_at(&repo, "rename", base_ts);
+
+        let report = compute_file_churn(
+            &root,
+            "HEAD",
+            &["src/new.rs".to_string(), "src/old.rs".to_string()],
+            90,
+            500,
+        )
+        .unwrap();
+        assert_eq!(report.status, ChurnStatus::Complete);
+        let counts = report.file_commit_counts.unwrap();
+        // Rename is not followed: new.rs sees only the rename commit (1),
+        // old.rs sees add + edit + removal (3).
+        assert_eq!(counts["src/new.rs"], 1);
+        assert_eq!(counts["src/old.rs"], 3);
+    }
+
+    #[test]
+    fn churn_invalid_ref_returns_error() {
+        let (repo, root) = make_repo();
+        write_file(&repo, &root, "src/lib.rs", "fn a() {}\n");
+        commit_at(&repo, "init", 1_700_000_000);
+
+        let err = compute_file_churn(&root, "no-such-ref", &["src/lib.rs".to_string()], 90, 500);
+        assert!(err.is_err());
     }
 }
