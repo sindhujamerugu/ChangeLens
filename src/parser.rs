@@ -480,7 +480,8 @@ pub fn normalize_type_repr(raw: &str) -> String {
         .replace("< ", "<")
         .replace(" >", ">")
         .replace(" ,", ",")
-        .replace(", ", ",");
+        .replace(", ", ",")
+        .replace("& ", "&");
     strip_lifetimes(&s)
 }
 
@@ -495,18 +496,24 @@ fn strip_lifetimes(s: &str) -> String {
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            // remove trailing ", " that preceded this lifetime
-            if out.ends_with(", ") {
-                out.truncate(out.len() - 2);
-            } else if out.ends_with(',') {
-                out.pop();
-            }
-            // skip following ", " separator
-            if i < chars.len() && chars[i] == ',' {
-                i += 1;
-                if i < chars.len() && chars[i] == ' ' {
+            if out.ends_with('&') {
+                // Normalize `&'a Foo` -> `&Foo` and `&'a mut Foo` -> `&mut Foo`.
+                while i < chars.len() && chars[i].is_whitespace() {
                     i += 1;
                 }
+            } else if i < chars.len() && chars[i] == ',' {
+                // Skip the following comma separator (and any space after it).
+                // Keep any preceding comma intact so `Foo<T,'a,U>` becomes `Foo<T,U>`.
+                i += 1;
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+            } else if out.ends_with(", ") {
+                // Trailing lifetime: remove the preceding ", ".
+                out.truncate(out.len() - 2);
+            } else if out.ends_with(',') {
+                // Trailing lifetime: remove the preceding ",".
+                out.pop();
             }
         } else {
             out.push(chars[i]);
@@ -542,7 +549,7 @@ pub fn parse_file_full(
         source_bytes,
         file_path: file_path.to_string(),
         crate_id: crate_id.clone(),
-        root_dir: root_dir.to_string(),
+        root_dir: normalize_root_dir(root_dir),
         fn_counter: 0,
         scope_counter: 0,
         scopes: BTreeMap::new(),
@@ -605,6 +612,16 @@ impl P2Ctx {
         let v = self.fn_counter;
         self.fn_counter += 1;
         v
+    }
+}
+
+/// Normalize a crate root directory so `"src"` and `"src/"` behave identically.
+fn normalize_root_dir(root_dir: &str) -> String {
+    let trimmed = root_dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
     }
 }
 
@@ -717,7 +734,8 @@ fn p2_walk(
         "use_declaration" if !in_fn => {
             if let Some(arg) = node.child_by_field_name("argument") {
                 let mut entries: Vec<ImportEntry> = Vec::new();
-                p2_collect_use(arg, ctx, &[], mod_path, scope, &mut entries);
+                let initial = UsePathState::empty();
+                p2_collect_use(arg, ctx, &initial, mod_path, scope, &mut entries);
                 if let Some(s) = ctx.scopes.get_mut(&scope) {
                     s.imports.extend(entries);
                 }
@@ -740,18 +758,35 @@ fn p2_walk(
     }
 }
 
+fn is_path_attribute(attr_item: Node, ctx: &P2Ctx) -> bool {
+    if attr_item.kind() != "attribute_item" {
+        return false;
+    }
+    let mut cur = attr_item.walk();
+    for child in attr_item.named_children(&mut cur) {
+        if child.kind() == "attribute"
+            && let Some(name_node) = child.named_child(0)
+        {
+            return name_node.kind() == "identifier"
+                && ctx.text(name_node) == "path"
+                && child.child_by_field_name("value").is_some();
+        }
+    }
+    false
+}
+
 fn p2_has_path_attr(node: Node, ctx: &P2Ctx) -> bool {
     // Check children of the mod_item itself
     let mut cur = node.walk();
     for child in node.children(&mut cur) {
-        if child.kind() == "attribute_item" && ctx.text(child).contains("path") {
+        if is_path_attribute(child, ctx) {
             return true;
         }
     }
     // Also check previous siblings (outer attributes appear before the mod_item)
     let mut prev = node.prev_sibling();
     while let Some(sib) = prev {
-        if sib.kind() == "attribute_item" && ctx.text(sib).contains("path") {
+        if is_path_attribute(sib, ctx) {
             return true;
         }
         // Stop at non-attribute siblings
@@ -800,17 +835,52 @@ fn p2_impl_context(fn_node: Node, ctx: &P2Ctx) -> ImplContext {
     ImplContext::Free
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UsePathAnchor {
+    None,
+    Crate,
+    SelfMod,
+    Super,
+    External,
+    SuperBeyondRoot,
+}
+
+#[derive(Debug, Clone)]
+struct UsePathState {
+    anchor: UsePathAnchor,
+    segments: Vec<String>,
+}
+
+impl UsePathState {
+    fn empty() -> Self {
+        UsePathState {
+            anchor: UsePathAnchor::None,
+            segments: Vec::new(),
+        }
+    }
+
+    fn unresolvable_reason(&self) -> Option<ImportUnresolvableReason> {
+        match self.anchor {
+            UsePathAnchor::Crate | UsePathAnchor::SelfMod | UsePathAnchor::Super => None,
+            UsePathAnchor::SuperBeyondRoot => Some(ImportUnresolvableReason::SuperBeyondCrateRoot),
+            UsePathAnchor::External | UsePathAnchor::None => {
+                Some(ImportUnresolvableReason::UnknownPathAnchor)
+            }
+        }
+    }
+}
+
 fn p2_collect_use(
     node: Node,
     ctx: &P2Ctx,
-    prefix: &[String],
+    prefix: &UsePathState,
     mod_path: &[String],
     scope_id: ScopeId,
     out: &mut Vec<ImportEntry>,
 ) {
     match node.kind() {
         "scoped_use_list" => {
-            let mut new_prefix = prefix.to_vec();
+            let mut new_prefix = prefix.clone();
             if let Some(p) = node.child_by_field_name("path") {
                 p2_extend_path(p, ctx, mod_path, &mut new_prefix);
             }
@@ -823,41 +893,67 @@ fn p2_collect_use(
                 }
             }
         }
+        "use_list" => {
+            let mut cur = node.walk();
+            for child in node.children(&mut cur) {
+                if !matches!(child.kind(), "{" | "}" | ",") {
+                    p2_collect_use(child, ctx, prefix, mod_path, scope_id, out);
+                }
+            }
+        }
         "use_as_clause" => {
             let local = node
                 .child_by_field_name("alias")
                 .map(|n| ctx.text(n).to_string())
                 .unwrap_or_default();
             if let Some(path) = node.child_by_field_name("path") {
-                let mut segs = prefix.to_vec();
-                p2_extend_path(path, ctx, mod_path, &mut segs);
-                if let Some(item) = segs.pop() {
+                let mut state = prefix.clone();
+                p2_extend_path(path, ctx, mod_path, &mut state);
+                let reason = state.unresolvable_reason();
+                if let Some(item) = state.segments.pop() {
                     out.push(ImportEntry {
                         local_name: local,
-                        module_path: segs,
+                        module_path: if state.anchor == UsePathAnchor::SuperBeyondRoot {
+                            Vec::new()
+                        } else {
+                            state.segments
+                        },
                         item_name: item,
-                        unresolvable_reason: None,
+                        unresolvable_reason: reason,
                     });
                 }
             }
         }
         "use_wildcard" => {
+            let mut state = prefix.clone();
+            if let Some(child) = node.named_child(0) {
+                p2_extend_path(child, ctx, mod_path, &mut state);
+            }
             out.push(ImportEntry {
                 local_name: "*".to_string(),
-                module_path: prefix.to_vec(),
+                module_path: if state.anchor == UsePathAnchor::SuperBeyondRoot {
+                    Vec::new()
+                } else {
+                    state.segments
+                },
                 item_name: "*".to_string(),
                 unresolvable_reason: Some(ImportUnresolvableReason::GlobImport),
             });
         }
         _ => {
-            let mut segs = prefix.to_vec();
-            p2_extend_path(node, ctx, mod_path, &mut segs);
-            if let Some(item) = segs.pop() {
+            let mut state = prefix.clone();
+            p2_extend_path(node, ctx, mod_path, &mut state);
+            let reason = state.unresolvable_reason();
+            if let Some(item) = state.segments.pop() {
                 out.push(ImportEntry {
                     local_name: item.clone(),
-                    module_path: segs,
+                    module_path: if state.anchor == UsePathAnchor::SuperBeyondRoot {
+                        Vec::new()
+                    } else {
+                        state.segments
+                    },
                     item_name: item,
-                    unresolvable_reason: None,
+                    unresolvable_reason: reason,
                 });
             }
         }
@@ -865,40 +961,61 @@ fn p2_collect_use(
     let _ = scope_id;
 }
 
-fn p2_extend_path(node: Node, ctx: &P2Ctx, mod_path: &[String], out: &mut Vec<String>) {
+fn p2_extend_path(node: Node, ctx: &P2Ctx, mod_path: &[String], state: &mut UsePathState) {
     match node.kind() {
         "scoped_identifier" => {
             if let Some(p) = node.child_by_field_name("path") {
-                p2_extend_path(p, ctx, mod_path, out);
+                p2_extend_path(p, ctx, mod_path, state);
             }
             if let Some(n) = node.child_by_field_name("name") {
-                let s = ctx.text(n).to_string();
-                if !s.is_empty() {
-                    out.push(s);
-                }
+                p2_extend_path(n, ctx, mod_path, state);
             }
         }
         "identifier" => {
             let s = ctx.text(node).to_string();
             if !s.is_empty() {
-                out.push(s);
+                if state.anchor == UsePathAnchor::None {
+                    state.anchor = UsePathAnchor::External;
+                }
+                state.segments.push(s);
             }
         }
-        "crate" => {} // anchor — don't push; path is crate-relative
+        "crate" => {
+            if state.anchor == UsePathAnchor::None {
+                state.anchor = UsePathAnchor::Crate;
+            }
+        }
         "self" => {
-            for s in mod_path {
-                out.push(s.clone());
+            // At the start of a path (`use self::foo;`), anchor to `mod_path`.
+            // Inside a nested use tree (`use crate::a::{self, foo};`), `self`
+            // refers to the current prefix itself — do not append `mod_path`.
+            if state.anchor == UsePathAnchor::None {
+                state.anchor = UsePathAnchor::SelfMod;
+                state.segments.extend(mod_path.iter().cloned());
             }
         }
         "super" => {
-            // super:: means parent of current module — seed with mod_path then pop one
-            if out.is_empty() {
-                for s in mod_path {
-                    out.push(s.clone());
+            match state.anchor {
+                UsePathAnchor::None => {
+                    state.anchor = UsePathAnchor::Super;
+                    state.segments.extend(mod_path.iter().cloned());
+                    if state.segments.pop().is_none() {
+                        state.anchor = UsePathAnchor::SuperBeyondRoot;
+                    }
                 }
-            }
-            if !out.is_empty() {
-                out.pop();
+                UsePathAnchor::Super => {
+                    if state.segments.pop().is_none() {
+                        state.anchor = UsePathAnchor::SuperBeyondRoot;
+                    }
+                }
+                UsePathAnchor::SuperBeyondRoot => {
+                    // Already past crate root — keep unresolvable and never re-seed.
+                }
+                _ => {
+                    if state.segments.pop().is_none() {
+                        state.anchor = UsePathAnchor::SuperBeyondRoot;
+                    }
+                }
             }
         }
         _ => {}
@@ -1005,15 +1122,28 @@ fn p2_collect_segs(node: Node, ctx: &P2Ctx, segs: &mut Vec<String>, anchor: &mut
                 p2_collect_segs(p, ctx, segs, anchor);
             }
             if let Some(n) = node.child_by_field_name("name") {
-                segs.push(ctx.text(n).to_string());
+                p2_collect_segs(n, ctx, segs, anchor);
             }
         }
-        "identifier" => segs.push(ctx.text(node).to_string()),
+        "generic_type" => {
+            if let Some(t) = node.child_by_field_name("type") {
+                p2_collect_segs(t, ctx, segs, anchor);
+            }
+        }
+        "scoped_type_identifier" => {
+            if let Some(p) = node.child_by_field_name("path") {
+                p2_collect_segs(p, ctx, segs, anchor);
+            }
+            if let Some(n) = node.child_by_field_name("name") {
+                p2_collect_segs(n, ctx, segs, anchor);
+            }
+        }
+        "identifier" | "type_identifier" => segs.push(ctx.text(node).to_string()),
         "crate" => *anchor = PathAnchor::Crate,
         "self" => *anchor = PathAnchor::SelfMod,
         "super" => {
             *anchor = match anchor {
-                PathAnchor::Super(n) => PathAnchor::Super(*n + 1),
+                PathAnchor::Super(n) => PathAnchor::Super(n.saturating_add(1)),
                 _ => PathAnchor::Super(1),
             };
         }
@@ -1025,49 +1155,64 @@ fn p2_collect_segs(node: Node, ctx: &P2Ctx, segs: &mut Vec<String>, anchor: &mut
 // analyse_function_body — populate FunctionBodyAnalysis
 // ===========================================================================
 
+fn inner_mut_pattern(mut_node: Node) -> Option<Node> {
+    let mut cur = mut_node.walk();
+    mut_node
+        .named_children(&mut cur)
+        .find(|c| c.kind() != "mutable_specifier")
+}
+
+fn analyse_pattern(
+    pattern: Node,
+    ctx: &P2Ctx,
+    shadow_names: &mut std::collections::BTreeSet<String>,
+    unsupported_flag: &mut bool,
+    allow_wildcard: bool,
+) {
+    match pattern.kind() {
+        "identifier" => {
+            let s = ctx.text(pattern).to_string();
+            if !s.is_empty() {
+                shadow_names.insert(s);
+            }
+        }
+        "_" if allow_wildcard => {}
+        "mut_pattern" => {
+            if let Some(inner) = inner_mut_pattern(pattern) {
+                analyse_pattern(inner, ctx, shadow_names, unsupported_flag, allow_wildcard);
+            } else {
+                *unsupported_flag = true;
+            }
+        }
+        "ref_pattern" => {
+            if let Some(inner) = pattern.named_child(0) {
+                analyse_pattern(inner, ctx, shadow_names, unsupported_flag, allow_wildcard);
+            } else {
+                *unsupported_flag = true;
+            }
+        }
+        _ => {
+            *unsupported_flag = true;
+        }
+    }
+}
+
 fn analyse_function_body(fn_node: Node, ctx: &P2Ctx) -> FunctionBodyAnalysis {
     let mut a = FunctionBodyAnalysis::default();
     // Parameters
     if let Some(params) = fn_node.child_by_field_name("parameters") {
         let mut cur = params.walk();
         for param in params.children(&mut cur) {
-            if param.kind() == "parameter" {
-                match param.child_by_field_name("pattern") {
-                    Some(p) if p.kind() == "identifier" => {
-                        let s = ctx.text(p).to_string();
-                        if !s.is_empty() {
-                            a.shadow_names.insert(s);
-                        }
-                    }
-                    Some(p) if p.kind() == "mut_pattern" => {
-                        if let Some(inner) = p.child_by_field_name("pattern") {
-                            if inner.kind() == "identifier" {
-                                let s = ctx.text(inner).to_string();
-                                if !s.is_empty() {
-                                    a.shadow_names.insert(s);
-                                }
-                            } else {
-                                a.has_unsupported_params = true;
-                            }
-                        }
-                    }
-                    Some(p) if p.kind() == "ref_pattern" => {
-                        if let Some(inner) = p.named_child(0) {
-                            if inner.kind() == "identifier" {
-                                let s = ctx.text(inner).to_string();
-                                if !s.is_empty() {
-                                    a.shadow_names.insert(s);
-                                }
-                            } else {
-                                a.has_unsupported_params = true;
-                            }
-                        }
-                    }
-                    Some(_) => {
-                        a.has_unsupported_params = true;
-                    }
-                    None => {}
-                }
+            if param.kind() == "parameter"
+                && let Some(p) = param.child_by_field_name("pattern")
+            {
+                analyse_pattern(
+                    p,
+                    ctx,
+                    &mut a.shadow_names,
+                    &mut a.has_unsupported_params,
+                    true,
+                );
             }
         }
     }
@@ -1080,37 +1225,23 @@ fn analyse_function_body(fn_node: Node, ctx: &P2Ctx) -> FunctionBodyAnalysis {
 
 fn walk_body_for_analysis(node: Node, ctx: &P2Ctx, a: &mut FunctionBodyAnalysis) {
     match node.kind() {
-        "closure_expression" => return, // separate scope
-        "let_declaration" => match node.child_by_field_name("pattern") {
-            Some(p) if p.kind() == "identifier" => {
-                let s = ctx.text(p).to_string();
-                if !s.is_empty() {
-                    a.shadow_names.insert(s);
-                }
-            }
-            Some(p) if p.kind() == "mut_pattern" => {
-                if let Some(inner) = p.child_by_field_name("pattern") {
-                    if inner.kind() == "identifier" {
-                        let s = ctx.text(inner).to_string();
-                        if !s.is_empty() {
-                            a.shadow_names.insert(s);
-                        }
-                    } else {
-                        a.has_unsupported_bindings = true;
-                    }
-                }
-            }
-            Some(_) => {
+        "closure_expression" | "function_item" => return, // separate scope
+        "let_declaration" => {
+            if node.child_by_field_name("alternative").is_some() {
+                // `let ... else { ... };`
                 a.has_unsupported_bindings = true;
             }
-            None => {}
-        },
-        "for_expression"
-        | "if_let_expression"
-        | "while_let_expression"
-        | "match_expression"
-        | "if_expression"
-        | "while_expression" => {
+            if let Some(p) = node.child_by_field_name("pattern") {
+                analyse_pattern(
+                    p,
+                    ctx,
+                    &mut a.shadow_names,
+                    &mut a.has_unsupported_bindings,
+                    true,
+                );
+            }
+        }
+        "for_expression" | "match_expression" | "let_condition" | "let_chain" => {
             a.has_unsupported_bindings = true;
         }
         "use_declaration" => {
@@ -2281,5 +2412,480 @@ mod phase2_tests {
         assert_eq!(e.item_name, "foo");
         assert_eq!(e.module_path, vec!["a".to_string()]);
         assert!(e.unresolvable_reason.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Stabilization regression tests (A–G)
+    // -----------------------------------------------------------------------
+
+    // --- A: Conditionals & let patterns -------------------------------------
+
+    #[test]
+    fn reg_a_plain_if_does_not_set_unsupported_bindings() {
+        let p = pf("fn run(flag: bool) { if flag { let x = 1; let _ = x; } }");
+        let d = get_fn(&p, "run");
+        assert!(!d.body_analysis.has_unsupported_bindings);
+        assert!(d.body_analysis.shadow_names.contains("x"));
+        assert!(!d.body_analysis.shadow_names.contains("_"));
+    }
+
+    #[test]
+    fn reg_a_plain_while_does_not_set_unsupported_bindings() {
+        let p = pf("fn run(mut cond: bool) { while cond { cond = false; } }");
+        let d = get_fn(&p, "run");
+        assert!(!d.body_analysis.has_unsupported_bindings);
+        assert!(d.body_analysis.shadow_names.contains("cond"));
+    }
+
+    #[test]
+    fn reg_a_while_let_sets_unsupported_bindings() {
+        let p = pf(
+            "fn run(mut val: Option<i32>) { while let Some(x) = val { let _ = x; val = None; } }",
+        );
+        let d = get_fn(&p, "run");
+        assert!(d.body_analysis.has_unsupported_bindings);
+    }
+
+    #[test]
+    fn reg_a_if_let_chain_sets_unsupported_bindings() {
+        let p = pf(
+            "fn run(flag: bool, val: Option<i32>) { if flag && let Some(x) = val { let _ = x; } }",
+        );
+        let d = get_fn(&p, "run");
+        assert!(d.body_analysis.has_unsupported_bindings);
+    }
+
+    #[test]
+    fn reg_a_wildcard_let_is_not_binding_or_unsupported() {
+        let p = pf("fn run() { let _ = 42; }");
+        let d = get_fn(&p, "run");
+        assert!(!d.body_analysis.has_unsupported_bindings);
+        assert!(d.body_analysis.shadow_names.is_empty());
+    }
+
+    #[test]
+    fn reg_a_ref_let_and_ref_mut_let_record_shadow_names() {
+        let p = pf("fn run(mut v: i32) { let ref a = v; let ref mut b = v; let _ = (a, b); }");
+        let d = get_fn(&p, "run");
+        assert!(!d.body_analysis.has_unsupported_bindings);
+        assert!(d.body_analysis.shadow_names.contains("a"));
+        assert!(d.body_analysis.shadow_names.contains("b"));
+    }
+
+    #[test]
+    fn reg_a_let_else_sets_unsupported_bindings() {
+        let p = pf("fn run(v: Option<i32>) -> i32 { let Some(x) = v else { return 0; }; x }");
+        let d = get_fn(&p, "run");
+        assert!(d.body_analysis.has_unsupported_bindings);
+    }
+
+    #[test]
+    fn reg_a_mut_param_recorded_in_shadow_names() {
+        let p = pf("fn run(mut save: i32) { save += 1; }");
+        let d = get_fn(&p, "run");
+        assert!(!d.body_analysis.has_unsupported_params);
+        assert!(d.body_analysis.shadow_names.contains("save"));
+    }
+
+    #[test]
+    fn reg_a_wildcard_parameter_is_supported() {
+        let p = pf("fn process(_: i32) {}");
+        let d = get_fn(&p, "process");
+
+        assert!(!d.body_analysis.has_unsupported_params);
+        assert!(!d.body_analysis.shadow_names.contains("_"));
+    }
+
+    // --- B: Nested local function isolation ---------------------------------
+
+    #[test]
+    fn reg_b_nested_fn_does_not_leak_into_outer_analysis() {
+        let src = r#"
+fn outer() {
+    let outer_var = 1;
+    fn inner(save: i32, (a, b): (i32, i32)) {
+        use crate::something::helper;
+        let inner_var = 2;
+        for _i in 0..1 {}
+        let _ = (save, a, b, inner_var);
+    }
+    let _ = outer_var;
+    inner(0, (0, 0));
+}
+"#;
+        let p = pf(src);
+        let outer = get_fn(&p, "outer");
+        let inner = get_fn(&p, "inner");
+
+        assert!(!outer.is_local_fn);
+        assert!(outer.body_analysis.shadow_names.contains("outer_var"));
+        assert!(!outer.body_analysis.shadow_names.contains("save"));
+        assert!(!outer.body_analysis.shadow_names.contains("inner_var"));
+        assert!(!outer.body_analysis.has_unsupported_bindings);
+        assert!(!outer.body_analysis.has_unsupported_params);
+        assert!(!outer.body_analysis.has_function_body_use);
+
+        assert!(inner.is_local_fn);
+        assert!(inner.body_analysis.shadow_names.contains("save"));
+        assert!(inner.body_analysis.shadow_names.contains("inner_var"));
+        assert!(inner.body_analysis.has_unsupported_bindings);
+        assert!(inner.body_analysis.has_unsupported_params);
+        assert!(inner.body_analysis.has_function_body_use);
+    }
+
+    // --- C: Rust use-tree parsing -------------------------------------------
+
+    #[test]
+    fn reg_c_super_beyond_crate_root_single_and_multiple() {
+        let p_root = parse_file_full(
+            "use super::foo; fn f() {}",
+            "src/lib.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec![],
+            "src/",
+        )
+        .unwrap();
+        let s_root = p_root.scopes.get(&p_root.root_scope_id).unwrap();
+        let e_root = s_root
+            .imports
+            .iter()
+            .find(|e| e.local_name == "foo")
+            .unwrap();
+        assert_eq!(
+            e_root.unresolvable_reason,
+            Some(ImportUnresolvableReason::SuperBeyondCrateRoot)
+        );
+        assert!(e_root.module_path.is_empty());
+
+        let p_nested = parse_file_full(
+            "use super::super::foo; fn f() {}",
+            "src/a.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["a".into()],
+            "src/",
+        )
+        .unwrap();
+        let s_nested = p_nested.scopes.get(&p_nested.root_scope_id).unwrap();
+        let e_nested = s_nested
+            .imports
+            .iter()
+            .find(|e| e.local_name == "foo")
+            .unwrap();
+        assert_eq!(
+            e_nested.unresolvable_reason,
+            Some(ImportUnresolvableReason::SuperBeyondCrateRoot)
+        );
+        assert!(e_nested.module_path.is_empty());
+    }
+
+    #[test]
+    fn reg_c_super_super_within_crate_root_resolves() {
+        let p = parse_file_full(
+            "use super::super::foo; fn f() {}",
+            "src/a/b.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["a".into(), "b".into()],
+            "src/",
+        )
+        .unwrap();
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.local_name == "foo").unwrap();
+        assert_eq!(e.item_name, "foo");
+        assert!(e.module_path.is_empty());
+        assert!(e.unresolvable_reason.is_none());
+    }
+
+    #[test]
+    fn reg_c_wildcard_preserves_module_path() {
+        let p = pf("use crate::a::*; fn f() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+        let e = s.imports.iter().find(|e| e.item_name == "*").unwrap();
+        assert_eq!(e.module_path, vec!["a".to_string()]);
+        assert_eq!(
+            e.unresolvable_reason,
+            Some(ImportUnresolvableReason::GlobImport)
+        );
+    }
+
+    #[test]
+    fn reg_c_crate_vs_external_path_anchor() {
+        let p = pf("use crate::a::foo; use std::a::bar; fn f() {}");
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+
+        let foo = s.imports.iter().find(|e| e.local_name == "foo").unwrap();
+        assert_eq!(foo.module_path, vec!["a".to_string()]);
+        assert_eq!(foo.item_name, "foo");
+        assert!(foo.unresolvable_reason.is_none());
+
+        let bar = s.imports.iter().find(|e| e.local_name == "bar").unwrap();
+        assert_eq!(bar.module_path, vec!["std".to_string(), "a".to_string()]);
+        assert_eq!(bar.item_name, "bar");
+        assert_eq!(
+            bar.unresolvable_reason,
+            Some(ImportUnresolvableReason::UnknownPathAnchor)
+        );
+    }
+
+    #[test]
+    fn reg_c_nested_use_tree_self_uses_prefix_not_mod_path() {
+        let p = parse_file_full(
+            "use crate::a::{self, foo}; fn f() {}",
+            "src/x.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["x".into()],
+            "src/",
+        )
+        .unwrap();
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+
+        let mod_a = s.imports.iter().find(|e| e.local_name == "a").unwrap();
+        assert_eq!(mod_a.item_name, "a");
+        assert!(mod_a.module_path.is_empty());
+        assert!(mod_a.unresolvable_reason.is_none());
+
+        let foo = s.imports.iter().find(|e| e.local_name == "foo").unwrap();
+        assert_eq!(foo.item_name, "foo");
+        assert_eq!(foo.module_path, vec!["a".to_string()]);
+        assert!(foo.unresolvable_reason.is_none());
+    }
+
+    #[test]
+    fn reg_c_nested_use_tree_combinations() {
+        let src = r#"
+use crate::a::{self, b::{self, c, *}, d as e};
+use {crate::m::one, std::io::Read};
+fn f() {}
+"#;
+        let p = parse_file_full(
+            src,
+            "src/x.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec!["x".into()],
+            "src/",
+        )
+        .unwrap();
+        let s = p.scopes.get(&p.root_scope_id).unwrap();
+
+        let a = s.imports.iter().find(|e| e.local_name == "a").unwrap();
+        assert!(a.module_path.is_empty());
+        assert!(a.unresolvable_reason.is_none());
+
+        let b = s.imports.iter().find(|e| e.local_name == "b").unwrap();
+        assert_eq!(b.module_path, vec!["a".to_string()]);
+        assert!(b.unresolvable_reason.is_none());
+
+        let c = s.imports.iter().find(|e| e.local_name == "c").unwrap();
+        assert_eq!(c.module_path, vec!["a".to_string(), "b".to_string()]);
+        assert!(c.unresolvable_reason.is_none());
+
+        let glob = s.imports.iter().find(|e| e.item_name == "*").unwrap();
+        assert_eq!(glob.module_path, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            glob.unresolvable_reason,
+            Some(ImportUnresolvableReason::GlobImport)
+        );
+
+        let e = s.imports.iter().find(|e| e.local_name == "e").unwrap();
+        assert_eq!(e.item_name, "d");
+        assert_eq!(e.module_path, vec!["a".to_string()]);
+        assert!(e.unresolvable_reason.is_none());
+
+        let one = s.imports.iter().find(|e| e.local_name == "one").unwrap();
+        assert_eq!(one.module_path, vec!["m".to_string()]);
+        assert!(one.unresolvable_reason.is_none());
+
+        let read = s.imports.iter().find(|e| e.local_name == "Read").unwrap();
+        assert_eq!(read.module_path, vec!["std".to_string(), "io".to_string()]);
+        assert_eq!(
+            read.unresolvable_reason,
+            Some(ImportUnresolvableReason::UnknownPathAnchor)
+        );
+    }
+
+    // --- D: Exact #[path] attribute detection -------------------------------
+
+    #[test]
+    fn reg_d_path_attribute_exact_syntax_match() {
+        let src = r#"
+#[path = "custom.rs"]
+mod custom;
+
+#[cfg(feature = "filepath")]
+mod gated;
+
+#[doc = "path module"]
+mod documented;
+"#;
+        let p = pf(src);
+
+        let custom = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "custom")
+            .unwrap();
+        assert!(custom.has_path_attribute);
+
+        let gated = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "gated")
+            .unwrap();
+        assert!(!gated.has_path_attribute);
+
+        let documented = p
+            .mod_declarations
+            .iter()
+            .find(|d| d.declared_name == "documented")
+            .unwrap();
+        assert!(!documented.has_path_attribute);
+    }
+
+    // --- E: Generic and turbofish call paths --------------------------------
+
+    #[test]
+    fn reg_e_turbofish_call_preserves_type_prefix() {
+        let src = r#"
+fn f() {
+    Foo::<u32>::new();
+    module::Foo::<String>::create();
+    crate::module::Foo::<String>::build();
+}
+"#;
+        let p = pf(src);
+
+        let new_call = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "new")
+            .unwrap();
+        assert_eq!(new_call.path_prefix, vec!["Foo".to_string()]);
+        assert_eq!(new_call.path_anchor, PathAnchor::Unknown);
+
+        let create_call = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "create")
+            .unwrap();
+        assert_eq!(
+            create_call.path_prefix,
+            vec!["module".to_string(), "Foo".to_string()]
+        );
+        assert_eq!(create_call.path_anchor, PathAnchor::Unknown);
+
+        let build_call = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "build")
+            .unwrap();
+        assert_eq!(
+            build_call.path_prefix,
+            vec!["module".to_string(), "Foo".to_string()]
+        );
+        assert_eq!(build_call.path_anchor, PathAnchor::Crate);
+    }
+
+    #[test]
+    fn reg_e_double_super_call_anchor() {
+        let p = pf("fn f() { super::super::foo(); }");
+        let c = p
+            .raw_call_sites
+            .iter()
+            .find(|c| c.callee_name == "foo")
+            .unwrap();
+        assert_eq!(c.path_anchor, PathAnchor::Super(2));
+        assert!(c.path_prefix.is_empty());
+    }
+
+    // --- F: Lifetime normalization ------------------------------------------
+
+    #[test]
+    fn reg_f_normalize_shared_and_mut_references() {
+        assert_eq!(normalize_type_repr("&'a Foo"), "&Foo");
+        assert_eq!(normalize_type_repr("& 'a Foo"), "&Foo");
+        assert_eq!(normalize_type_repr("&'a mut Foo"), "&mut Foo");
+        assert_eq!(normalize_type_repr("&mut Foo"), "&mut Foo");
+    }
+
+    #[test]
+    fn reg_f_normalize_multiple_lifetimes_and_nested_generics() {
+        assert_eq!(normalize_type_repr("Pair<'a, 'b, T>"), "Pair<T>");
+        assert_eq!(normalize_type_repr("Pair<T, 'a, U>"), "Pair<T,U>");
+        assert_eq!(normalize_type_repr("Pair<T, 'a>"), "Pair<T>");
+        assert_eq!(
+            normalize_type_repr("HashMap<&'a str, &'b mut Vec<&'c T>>"),
+            "HashMap<&str,&mut Vec<&T>>"
+        );
+        assert_eq!(
+            normalize_type_repr("Wrapper<'a, &'b Foo<'c, U>>"),
+            "Wrapper<&Foo<U>>"
+        );
+    }
+
+    // --- G: Module root path normalization ----------------------------------
+
+    #[test]
+    fn reg_g_root_dir_with_and_without_trailing_slash_match() {
+        let without_slash = parse_file_full(
+            "mod engine; mod outer { mod inner; }",
+            "src/lib.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec![],
+            "src",
+        )
+        .unwrap();
+
+        let with_slash = parse_file_full(
+            "mod engine; mod outer { mod inner; }",
+            "src/lib.rs",
+            CrateId {
+                root_file: "src/lib.rs".into(),
+                confidence: CrateConfidence::Conventional,
+            },
+            vec![],
+            "src/",
+        )
+        .unwrap();
+
+        let paths_without: Vec<_> = without_slash
+            .mod_declarations
+            .iter()
+            .map(|d| d.candidate_paths.clone())
+            .collect();
+        let paths_with: Vec<_> = with_slash
+            .mod_declarations
+            .iter()
+            .map(|d| d.candidate_paths.clone())
+            .collect();
+
+        assert_eq!(paths_without, paths_with);
+        assert_eq!(
+            paths_without[0],
+            ["src/engine.rs".to_string(), "src/engine/mod.rs".to_string()]
+        );
+        assert_eq!(
+            paths_without[1],
+            [
+                "src/outer/inner.rs".to_string(),
+                "src/outer/inner/mod.rs".to_string()
+            ]
+        );
     }
 }
