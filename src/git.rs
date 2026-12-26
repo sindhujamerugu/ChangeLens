@@ -409,6 +409,160 @@ pub fn list_test_rs_files(repo_path: &Path, ref_name: &str) -> Result<Vec<String
     Ok(collected.into_iter().collect())
 }
 
+/// Returns `true` if `path` has a JavaScript/TypeScript source extension
+/// supported by `lang_js` (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`,
+/// `.mts`, `.cts`), excluding TypeScript declaration files (`.d.ts`, `.d.mts`,
+/// `.d.cts`) which carry no runtime function bodies.
+pub fn is_js_ts_source_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+}
+
+/// Returns `true` if `path` looks like a JS/TS automated test file
+/// (`__tests__/` directory component or `.test.<ext>` / `.spec.<ext>` suffix).
+pub fn is_js_ts_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.split('/').any(|seg| seg == "__tests__") {
+        return true;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    for ext in [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"] {
+        if let Some(stem) = file_name.strip_suffix(ext)
+            && (stem.ends_with(".test") || stem.ends_with(".spec"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn js_ts_path_has_excluded_component(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        matches!(
+            seg,
+            "node_modules" | "dist" | "build" | ".next" | "coverage" | "__tests__"
+        )
+    })
+}
+
+/// Enumerate committed JS/JSX/TS/TSX source files eligible for dependency
+/// graph construction at `ref_name`.
+///
+/// Reads strictly from the committed Git tree. Excludes dependency/build
+/// directories (`node_modules`, `dist`, `build`, `.next`, `coverage`),
+/// `__tests__/`, `*.test.*`, `*.spec.*`, and `*.d.ts` declaration files.
+pub fn list_js_ts_files(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+
+    let tree = resolve_tree(&repo, ref_name)
+        .with_context(|| format!("Could not resolve ref '{ref_name}' to a tree"))?;
+
+    let mut collected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return git2::TreeWalkResult::Ok;
+        }
+        let Some(name) = entry.name() else {
+            return git2::TreeWalkResult::Ok;
+        };
+        let path = format!("{prefix}{name}");
+        if is_js_ts_source_path(&path)
+            && !js_ts_path_has_excluded_component(&path)
+            && !is_js_ts_test_path(&path)
+        {
+            collected.insert(path);
+        }
+        git2::TreeWalkResult::Ok
+    })
+    .with_context(|| format!("Failed to walk tree at '{ref_name}'"))?;
+
+    Ok(collected.into_iter().collect())
+}
+
+/// Enumerate committed JS/TS test files (`__tests__/`, `*.test.*`, `*.spec.*`)
+/// at `ref_name` without adding them to the production dependency graph.
+pub fn list_js_ts_test_files(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+
+    let tree = resolve_tree(&repo, ref_name)
+        .with_context(|| format!("Could not resolve ref '{ref_name}' to a tree"))?;
+
+    let mut collected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return git2::TreeWalkResult::Ok;
+        }
+        let Some(name) = entry.name() else {
+            return git2::TreeWalkResult::Ok;
+        };
+        let path = format!("{prefix}{name}");
+        if is_js_ts_source_path(&path)
+            && !path.split('/').any(|seg| {
+                matches!(
+                    seg,
+                    "node_modules" | "dist" | "build" | ".next" | "coverage"
+                )
+            })
+            && is_js_ts_test_path(&path)
+        {
+            collected.insert(path);
+        }
+        git2::TreeWalkResult::Ok
+    })
+    .with_context(|| format!("Failed to walk tree at '{ref_name}'"))?;
+
+    Ok(collected.into_iter().collect())
+}
+
+/// Enumerate all repo-relative blob paths at `ref_name` (used to detect
+/// project roots such as `package.json` cleanly from the committed tree).
+pub fn list_files_named(
+    repo_path: &Path,
+    ref_name: &str,
+    target_name: &str,
+) -> Result<Vec<String>> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+
+    let tree = resolve_tree(&repo, ref_name)
+        .with_context(|| format!("Could not resolve ref '{ref_name}' to a tree"))?;
+
+    let mut collected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return git2::TreeWalkResult::Ok;
+        }
+        let Some(name) = entry.name() else {
+            return git2::TreeWalkResult::Ok;
+        };
+        if name == target_name {
+            let path = format!("{prefix}{name}");
+            if !path.split('/').any(|seg| seg == "node_modules") {
+                collected.insert(path);
+            }
+        }
+        git2::TreeWalkResult::Ok
+    })
+    .with_context(|| format!("Failed to walk tree at '{ref_name}'"))?;
+
+    Ok(collected.into_iter().collect())
+}
+
 /// Compute deterministic file-level commit churn for `target_files` anchored
 /// to `target_ref`'s commit timestamp.
 ///
@@ -592,6 +746,317 @@ fn path_is_under_tests_dir(path: &str) -> bool {
 fn path_has_excluded_component(path: &str) -> bool {
     path.split('/')
         .any(|component| matches!(component, "tests" | "examples" | "benches"))
+}
+
+// ---------------------------------------------------------------------------
+// Repository discovery & commit history (pure git2, read-only)
+// ---------------------------------------------------------------------------
+
+/// Default number of recent commits returned by [`discover_repository`].
+pub const DEFAULT_DISCOVERY_COMMIT_LIMIT: usize = 30;
+
+/// Maximum allowed commit count requested from [`discover_repository`].
+pub const MAX_DISCOVERY_COMMIT_LIMIT: usize = 200;
+
+/// Metadata for a single Git commit discovered from a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub hash: String,
+    pub short_hash: String,
+    pub summary: String,
+    pub author: String,
+    /// Commit timestamp in seconds since Unix epoch.
+    pub timestamp: i64,
+    pub parent_hashes: Vec<String>,
+    pub is_merge: bool,
+    pub is_initial: bool,
+}
+
+/// Metadata for a local Git branch discovered from a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    pub is_head: bool,
+    pub head_hash: String,
+    pub head_short_hash: String,
+    pub head_summary: String,
+    pub parent_hash: Option<String>,
+    pub parent_short_hash: Option<String>,
+    pub parent_summary: Option<String>,
+}
+
+/// Automatic default comparison suggestion derived from HEAD and its first parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedComparison {
+    pub base_hash: String,
+    pub base_short_hash: String,
+    pub base_summary: String,
+    pub target_hash: String,
+    pub target_short_hash: String,
+    pub target_summary: String,
+    pub label: String,
+    pub is_merge_commit: bool,
+}
+
+/// Read-only snapshot of a local Git repository's current state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoDiscovery {
+    pub repo_name: String,
+    pub repo_path: String,
+    pub is_empty: bool,
+    pub current_branch: Option<String>,
+    pub detached_head: bool,
+    pub head_commit: Option<CommitInfo>,
+    pub branches: Vec<BranchInfo>,
+    pub recent_commits: Vec<CommitInfo>,
+    pub working_tree_dirty: bool,
+    pub working_tree_changed_count: usize,
+    pub suggested_comparison: Option<SuggestedComparison>,
+    pub warnings: Vec<String>,
+}
+
+fn commit_to_info(commit: &git2::Commit<'_>) -> CommitInfo {
+    let hash = commit.id().to_string();
+    let short_hash = hash.chars().take(7).collect();
+    let summary = commit.summary().unwrap_or("(no message)").to_string();
+    let author = commit.author().name().unwrap_or("Unknown").to_string();
+    let timestamp = commit.time().seconds();
+    let parent_hashes: Vec<String> = commit.parent_ids().map(|id| id.to_string()).collect();
+    let is_merge = parent_hashes.len() > 1;
+    let is_initial = parent_hashes.is_empty();
+
+    CommitInfo {
+        hash,
+        short_hash,
+        summary,
+        author,
+        timestamp,
+        parent_hashes,
+        is_merge,
+        is_initial,
+    }
+}
+
+/// Inspect a local Git repository without mutating state or shelling out to `git`.
+///
+/// Discovers the current branch / detached HEAD, HEAD commit, local branches,
+/// recent commit history (up to `max_commits`, clamped to
+/// `1..=MAX_DISCOVERY_COMMIT_LIMIT`), working-tree dirtiness, and an honest
+/// default comparison (`first parent → HEAD` when available).
+pub fn discover_repository(repo_path: &Path, max_commits: usize) -> Result<RepoDiscovery> {
+    let raw_str = repo_path.to_string_lossy();
+    if raw_str.trim().is_empty() {
+        bail!("Could not open Git repository: path must not be empty");
+    }
+    if raw_str.chars().any(char::is_control) {
+        bail!("Could not open Git repository: path must not contain control characters");
+    }
+    if !repo_path.exists() {
+        bail!(
+            "Could not open Git repository: path does not exist: {}",
+            repo_path.display()
+        );
+    }
+    if !repo_path.is_dir() {
+        bail!(
+            "Could not open Git repository: path is not a directory: {}",
+            repo_path.display()
+        );
+    }
+
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+
+    let display_path = repo
+        .workdir()
+        .unwrap_or_else(|| repo.path())
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let repo_name = Path::new(&display_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| display_path.clone());
+
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Working-tree status (ignored files excluded; bare repos report clean).
+    let (working_tree_dirty, working_tree_changed_count) = if repo.is_bare() {
+        (false, 0)
+    } else {
+        let mut status_opts = git2::StatusOptions::new();
+        status_opts
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .include_ignored(false)
+            .exclude_submodules(true);
+        match repo.statuses(Some(&mut status_opts)) {
+            Ok(statuses) => {
+                let count = statuses.len();
+                (count > 0, count)
+            }
+            Err(_) => (false, 0),
+        }
+    };
+
+    if working_tree_dirty {
+        warnings.push(format!(
+            "Working tree has {working_tree_changed_count} uncommitted change(s). ChangeLens analyzes committed snapshots only."
+        ));
+    }
+
+    let is_empty = repo.is_empty().unwrap_or(false) || repo.head().is_err();
+    let detached_head = !is_empty && repo.head_detached().unwrap_or(false);
+
+    if is_empty {
+        warnings.push(
+            "Repository is empty (no commits yet). Create a commit to enable analysis.".to_string(),
+        );
+        return Ok(RepoDiscovery {
+            repo_name,
+            repo_path: display_path,
+            is_empty: true,
+            current_branch: None,
+            detached_head: false,
+            head_commit: None,
+            branches: Vec::new(),
+            recent_commits: Vec::new(),
+            working_tree_dirty,
+            working_tree_changed_count,
+            suggested_comparison: None,
+            warnings,
+        });
+    }
+
+    let head = repo
+        .head()
+        .with_context(|| format!("Failed to read HEAD for {}", repo_path.display()))?;
+    let current_branch = if detached_head {
+        warnings.push("Repository is in detached HEAD state.".to_string());
+        None
+    } else if head.is_branch() {
+        head.shorthand().map(str::to_string)
+    } else {
+        None
+    };
+
+    let head_obj = head
+        .peel_to_commit()
+        .with_context(|| format!("Failed to peel HEAD to a commit in {}", repo_path.display()))?;
+    let head_commit = commit_to_info(&head_obj);
+
+    let suggested_comparison = if head_obj.parent_count() > 0 {
+        let parent = head_obj
+            .parent(0)
+            .with_context(|| "Failed to read first parent of HEAD commit")?;
+        let parent_info = commit_to_info(&parent);
+        if head_commit.is_merge {
+            warnings.push(
+                "HEAD is a merge commit. Default comparison uses its first parent → HEAD."
+                    .to_string(),
+            );
+        }
+        Some(SuggestedComparison {
+            base_hash: parent_info.hash,
+            base_short_hash: parent_info.short_hash,
+            base_summary: parent_info.summary,
+            target_hash: head_commit.hash.clone(),
+            target_short_hash: head_commit.short_hash.clone(),
+            target_summary: head_commit.summary.clone(),
+            label: if head_commit.is_merge {
+                "First Parent → Merge HEAD".to_string()
+            } else {
+                "Previous Commit → Current HEAD".to_string()
+            },
+            is_merge_commit: head_commit.is_merge,
+        })
+    } else {
+        warnings.push(
+            "HEAD is the initial commit and has no parent commit to compare against automatically."
+                .to_string(),
+        );
+        None
+    };
+
+    // Local branches sorted deterministically by branch name.
+    let mut branches: Vec<BranchInfo> = Vec::new();
+    if let Ok(branch_iter) = repo.branches(Some(git2::BranchType::Local)) {
+        for item in branch_iter.flatten() {
+            let (branch, _) = item;
+            let Ok(Some(name)) = branch.name() else {
+                continue;
+            };
+            let is_head = branch.is_head();
+            let Ok(commit) = branch.get().peel_to_commit() else {
+                continue;
+            };
+            let info = commit_to_info(&commit);
+            let (parent_hash, parent_short_hash, parent_summary) = if commit.parent_count() > 0 {
+                if let Ok(p) = commit.parent(0) {
+                    let pi = commit_to_info(&p);
+                    (Some(pi.hash), Some(pi.short_hash), Some(pi.summary))
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
+            branches.push(BranchInfo {
+                name: name.to_string(),
+                is_head,
+                head_hash: info.hash,
+                head_short_hash: info.short_hash,
+                head_summary: info.summary,
+                parent_hash,
+                parent_short_hash,
+                parent_summary,
+            });
+        }
+    }
+    branches.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Recent commits reachable from HEAD (deterministic topological + time order).
+    let limit = max_commits.clamp(1, MAX_DISCOVERY_COMMIT_LIMIT);
+    let mut revwalk = repo
+        .revwalk()
+        .context("Failed to initialize Git revision walker")?;
+    revwalk
+        .set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+        .context("Failed to configure revision walk sorting")?;
+    revwalk
+        .push(head_obj.id())
+        .context("Failed to start revision walk at HEAD")?;
+
+    let mut recent_commits: Vec<CommitInfo> = Vec::new();
+    for oid_res in revwalk {
+        if recent_commits.len() >= limit {
+            break;
+        }
+        let oid = match oid_res {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        if let Ok(commit) = repo.find_commit(oid) {
+            recent_commits.push(commit_to_info(&commit));
+        }
+    }
+
+    Ok(RepoDiscovery {
+        repo_name,
+        repo_path: display_path,
+        is_empty: false,
+        current_branch,
+        detached_head,
+        head_commit: Some(head_commit),
+        branches,
+        recent_commits,
+        working_tree_dirty,
+        working_tree_changed_count,
+        suggested_comparison,
+        warnings,
+    })
 }
 
 // ---------------------------------------------------------------------------

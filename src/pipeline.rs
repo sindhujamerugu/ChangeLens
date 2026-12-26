@@ -3,10 +3,115 @@
 //! Reused identically by both the CLI binary (`src/main.rs`) and the Axum
 //! REST API (`src/api.rs`). Performs zero formatting and zero network I/O.
 
-use crate::{diff, git, graph, impact, parser, scorer};
+use crate::{diff, git, graph, impact, lang_js, parser, scorer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// Supported static-analyzer language identifiers reported in coverage output.
+pub const SUPPORTED_LANGUAGES: &[&str] = &["rust", "javascript", "typescript"];
+
+/// High-level honesty status for how much of a commit diff was actually analyzed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisStatus {
+    /// Zero files changed between base and target refs.
+    NoChanges,
+    /// Files changed, but zero changed files matched a supported analyzer.
+    NoSupportedFiles,
+    /// Some changed files were analyzed and some were unsupported/unanalyzed.
+    Partial,
+    /// Every changed file matched a supported static analyzer.
+    Complete,
+}
+
+/// One changed file skipped because no static analyzer supports its language/type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedChangedFile {
+    pub old_path: String,
+    pub new_path: String,
+    pub status: git::DiffStatus,
+    pub extension: String,
+    pub detected_language: String,
+    pub reason: String,
+}
+
+/// Per-language file breakdown across all changed files in the diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageFileCount {
+    pub language: String,
+    pub changed_count: usize,
+    pub analyzed_count: usize,
+    pub unsupported_count: usize,
+}
+
+/// Explicit analysis-coverage summary so unsupported files are never hidden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalysisCoverage {
+    pub analysis_status: AnalysisStatus,
+    pub supported_languages: Vec<String>,
+    pub total_changed_files: usize,
+    pub analyzed_file_count: usize,
+    pub unsupported_file_count: usize,
+    pub language_counts: Vec<LanguageFileCount>,
+    pub unsupported_files: Vec<UnsupportedChangedFile>,
+}
+
+/// Classify a repo-relative path into `(extension, language_name, is_supported)`.
+pub fn classify_file_language(path: &str) -> (String, String, bool) {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        let ext = if lower.ends_with(".d.mts") {
+            "d.mts"
+        } else if lower.ends_with(".d.cts") {
+            "d.cts"
+        } else {
+            "d.ts"
+        };
+        return (ext.to_string(), "typescript-declaration".to_string(), false);
+    }
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (lang, supported) = match ext.as_str() {
+        "rs" => ("rust", true),
+        "js" | "jsx" | "mjs" | "cjs" => ("javascript", true),
+        "ts" | "tsx" | "mts" | "cts" => ("typescript", true),
+        "py" | "pyi" => ("python", false),
+        "css" | "scss" | "sass" | "less" => ("css", false),
+        "html" | "htm" => ("html", false),
+        "json" | "jsonc" => ("json", false),
+        "md" | "mdx" | "rst" => ("markdown", false),
+        "yml" | "yaml" => ("yaml", false),
+        "toml" => ("toml", false),
+        "sql" => ("sql", false),
+        "go" => ("go", false),
+        "java" => ("java", false),
+        "kt" | "kts" => ("kotlin", false),
+        "c" | "h" => ("c", false),
+        "cc" | "cpp" | "cxx" | "hpp" => ("cpp", false),
+        "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" => ("asset", false),
+        "txt" | "csv" | "env" | "example" | "gitignore" | "ini" | "lock" => ("config", false),
+        _ => ("unknown", false),
+    };
+    (ext, lang.to_string(), supported)
+}
+
+fn empty_coverage(status: AnalysisStatus) -> AnalysisCoverage {
+    AnalysisCoverage {
+        analysis_status: status,
+        supported_languages: SUPPORTED_LANGUAGES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        total_changed_files: 0,
+        analyzed_file_count: 0,
+        unsupported_file_count: 0,
+        language_counts: Vec::new(),
+        unsupported_files: Vec::new(),
+    }
+}
 
 /// Input parameters for a single commit-based ChangeLens analysis run.
 #[derive(Debug, Clone)]
@@ -89,6 +194,19 @@ pub struct FileAnalysis {
     pub warnings: Vec<String>,
 }
 
+/// One verified caller → callee edge exported from the target-snapshot graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEdgeSummary {
+    pub caller_id: parser::SymbolId,
+    pub callee_id: parser::SymbolId,
+    pub call_site_file: String,
+    pub call_site_start_line: u32,
+    pub call_site_start_col: u32,
+    pub call_site_end_line: u32,
+    pub call_site_end_col: u32,
+    pub resolution_method: graph::ResolutionMethod,
+}
+
 /// Complete Phase 2 graph + impact result bundle.
 #[derive(Debug)]
 pub struct Phase2Analysis {
@@ -96,6 +214,7 @@ pub struct Phase2Analysis {
     pub crate_root_count: usize,
     pub node_count: usize,
     pub edge_count: usize,
+    pub resolved_edges: Vec<ResolvedEdgeSummary>,
     pub ownership_map: BTreeMap<String, graph::FileOwnership>,
     pub match_entries: Vec<(impact::ChangedFunctionRef, impact::MatchResult)>,
     pub impact_result: impact::ImpactResult,
@@ -117,6 +236,7 @@ pub struct AnalysisReport {
     pub base_ref: String,
     pub target_ref: String,
     pub any_changed_files: bool,
+    pub coverage: AnalysisCoverage,
     pub files: Vec<FileAnalysis>,
     pub total_changed_functions: usize,
     pub files_with_function_hits: usize,
@@ -193,6 +313,7 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
             base_ref: req.base_ref.clone(),
             target_ref: req.target_ref.clone(),
             any_changed_files: false,
+            coverage: empty_coverage(AnalysisStatus::NoChanges),
             files: Vec::new(),
             total_changed_functions: 0,
             files_with_function_hits: 0,
@@ -201,6 +322,9 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
         });
     }
 
+    let total_changed_files = file_diffs.len();
+    let mut lang_buckets: BTreeMap<String, LanguageFileCount> = BTreeMap::new();
+    let mut unsupported_files: Vec<UnsupportedChangedFile> = Vec::new();
     let mut files: Vec<FileAnalysis> = Vec::new();
     let mut total_changed_functions: usize = 0;
     let mut files_with_function_hits: usize = 0;
@@ -208,9 +332,54 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
     for file_diff in file_diffs {
         let is_rust_new = file_diff.new_path.ends_with(".rs");
         let is_rust_old = file_diff.old_path.ends_with(".rs");
-        if !is_rust_new && !is_rust_old {
+        let is_js_new =
+            !file_diff.new_path.is_empty() && git::is_js_ts_source_path(&file_diff.new_path);
+        let is_js_old =
+            !file_diff.old_path.is_empty() && git::is_js_ts_source_path(&file_diff.old_path);
+        let is_supported = is_rust_new || is_rust_old || is_js_new || is_js_old;
+
+        let primary_path = if !file_diff.new_path.is_empty() {
+            &file_diff.new_path
+        } else {
+            &file_diff.old_path
+        };
+        let (ext, detected_lang, _) = classify_file_language(primary_path);
+        let bucket = lang_buckets
+            .entry(detected_lang.clone())
+            .or_insert_with(|| LanguageFileCount {
+                language: detected_lang.clone(),
+                changed_count: 0,
+                analyzed_count: 0,
+                unsupported_count: 0,
+            });
+        bucket.changed_count += 1;
+
+        if !is_supported {
+            bucket.unsupported_count += 1;
+            let ext_label = if ext.is_empty() {
+                "(no extension)".to_string()
+            } else {
+                format!(".{ext}")
+            };
+            let reason = if detected_lang == "typescript-declaration" {
+                "TypeScript declaration files (.d.ts) contain no runtime function bodies."
+                    .to_string()
+            } else {
+                format!(
+                    "File type '{ext_label}' ({detected_lang}) is not currently supported by ChangeLens static analyzers."
+                )
+            };
+            unsupported_files.push(UnsupportedChangedFile {
+                old_path: file_diff.old_path.clone(),
+                new_path: file_diff.new_path.clone(),
+                status: file_diff.status.clone(),
+                extension: ext,
+                detected_language: detected_lang,
+                reason,
+            });
             continue;
         }
+        bucket.analyzed_count += 1;
 
         let mut old_changed: Vec<diff::ChangedFunction> = Vec::new();
         let mut new_changed: Vec<diff::ChangedFunction> = Vec::new();
@@ -218,34 +387,48 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
         let mut new_hits: BTreeSet<String> = BTreeSet::new();
         let mut warnings: Vec<String> = Vec::new();
 
-        if !file_diff.old_ranges.is_empty() && is_rust_old {
+        if !file_diff.old_ranges.is_empty() && (is_rust_old || is_js_old) {
             match git::read_blob(&req.repo_path, &req.base_ref, &file_diff.old_path) {
-                Ok(source) => match parser::extract_functions(&source) {
-                    Ok(functions) => {
-                        old_changed =
-                            diff::find_changed_functions(&functions, &file_diff.old_ranges);
-                        for f in &old_changed {
-                            old_hits.insert(f.name.clone());
+                Ok(source) => {
+                    let parsed_fns = if is_rust_old {
+                        parser::extract_functions(&source)
+                    } else {
+                        lang_js::extract_functions(&source, &file_diff.old_path)
+                    };
+                    match parsed_fns {
+                        Ok(functions) => {
+                            old_changed =
+                                diff::find_changed_functions(&functions, &file_diff.old_ranges);
+                            for f in &old_changed {
+                                old_hits.insert(f.name.clone());
+                            }
                         }
+                        Err(e) => warnings.push(format!("Could not parse old version: {e}")),
                     }
-                    Err(e) => warnings.push(format!("Could not parse old version: {e}")),
-                },
+                }
                 Err(e) => warnings.push(format!("Could not read old blob: {e}")),
             }
         }
 
-        if !file_diff.new_ranges.is_empty() && is_rust_new {
+        if !file_diff.new_ranges.is_empty() && (is_rust_new || is_js_new) {
             match git::read_blob(&req.repo_path, &req.target_ref, &file_diff.new_path) {
-                Ok(source) => match parser::extract_functions(&source) {
-                    Ok(functions) => {
-                        new_changed =
-                            diff::find_changed_functions(&functions, &file_diff.new_ranges);
-                        for f in &new_changed {
-                            new_hits.insert(f.name.clone());
+                Ok(source) => {
+                    let parsed_fns = if is_rust_new {
+                        parser::extract_functions(&source)
+                    } else {
+                        lang_js::extract_functions(&source, &file_diff.new_path)
+                    };
+                    match parsed_fns {
+                        Ok(functions) => {
+                            new_changed =
+                                diff::find_changed_functions(&functions, &file_diff.new_ranges);
+                            for f in &new_changed {
+                                new_hits.insert(f.name.clone());
+                            }
                         }
+                        Err(e) => warnings.push(format!("Could not parse new version: {e}")),
                     }
-                    Err(e) => warnings.push(format!("Could not parse new version: {e}")),
-                },
+                }
                 Err(e) => warnings.push(format!("Could not read new blob: {e}")),
             }
         }
@@ -279,12 +462,35 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
         });
     }
 
+    let analyzed_file_count = files.len();
+    let unsupported_file_count = unsupported_files.len();
+    let analysis_status = if analyzed_file_count == 0 {
+        AnalysisStatus::NoSupportedFiles
+    } else if unsupported_file_count > 0 {
+        AnalysisStatus::Partial
+    } else {
+        AnalysisStatus::Complete
+    };
+    let coverage = AnalysisCoverage {
+        analysis_status,
+        supported_languages: SUPPORTED_LANGUAGES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        total_changed_files,
+        analyzed_file_count,
+        unsupported_file_count,
+        language_counts: lang_buckets.into_values().collect(),
+        unsupported_files,
+    };
+
     if !req.include_graph {
         return Ok(AnalysisReport {
             repo_path: req.repo_path.clone(),
             base_ref: req.base_ref.clone(),
             target_ref: req.target_ref.clone(),
             any_changed_files: true,
+            coverage,
             files,
             total_changed_functions,
             files_with_function_hits,
@@ -296,11 +502,68 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
     // --- 2. Phase 2: Dependency graph & reverse BFS impact -----------------
     let rs_files =
         git::list_rs_files(&req.repo_path, &req.target_ref).map_err(classify_git_error)?;
-    let crate_roots = graph::discover_crate_roots(&rs_files);
-    let (ownership_map, mut mod_diagnostics) =
-        graph::resolve_module_ownership(&req.repo_path, &req.target_ref, &rs_files, &crate_roots)
+    let js_ts_files =
+        git::list_js_ts_files(&req.repo_path, &req.target_ref).map_err(classify_git_error)?;
+
+    // Keep the Rust R14/R15 graph pipeline completely untouched.
+    let (crate_roots, ownership_map, mut mod_diagnostics, mut bundle) = if !rs_files.is_empty() {
+        let roots = graph::discover_crate_roots(&rs_files);
+        let (ownership, diags) =
+            graph::resolve_module_ownership(&req.repo_path, &req.target_ref, &rs_files, &roots)
+                .map_err(classify_git_error)?;
+        let g = graph::build_graph(&req.repo_path, &req.target_ref).map_err(classify_git_error)?;
+        (roots, ownership, diags, g)
+    } else {
+        (
+            Vec::new(),
+            BTreeMap::new(),
+            Vec::new(),
+            graph::GraphBundle {
+                graph: graph::FunctionGraph::new(),
+                node_lookup: BTreeMap::new(),
+                unresolved_calls: Vec::new(),
+                snapshot_ref: req.target_ref.clone(),
+            },
+        )
+    };
+
+    // Merge separate JS/JSX/TS/TSX conservative graph into the unified GraphBundle.
+    if !js_ts_files.is_empty() {
+        let js_data = lang_js::build_js_ts_graph(&req.repo_path, &req.target_ref, &js_ts_files)
             .map_err(classify_git_error)?;
-    let bundle = graph::build_graph(&req.repo_path, &req.target_ref).map_err(classify_git_error)?;
+        for node in js_data.nodes {
+            if !bundle.node_lookup.contains_key(&node.id) {
+                let id = node.id.clone();
+                let idx = bundle.graph.add_node(node);
+                bundle.node_lookup.insert(id, idx);
+            }
+        }
+        for (caller_id, callee_id, edge) in js_data.edges {
+            if let (Some(&src), Some(&dst)) = (
+                bundle.node_lookup.get(&caller_id),
+                bundle.node_lookup.get(&callee_id),
+            ) {
+                bundle.graph.add_edge(src, dst, edge);
+            }
+        }
+        bundle.unresolved_calls.extend(js_data.unresolved_calls);
+        bundle.unresolved_calls.sort_by(|a, b| {
+            (
+                &a.call_site_file,
+                a.call_site_start_line,
+                a.call_site_start_col,
+                &a.caller_id,
+                &a.callee_name,
+            )
+                .cmp(&(
+                    &b.call_site_file,
+                    b.call_site_start_line,
+                    b.call_site_start_col,
+                    &b.caller_id,
+                    &b.callee_name,
+                ))
+        });
+    }
 
     let mut changed_refs: Vec<impact::ChangedFunctionRef> = Vec::new();
     let mut extra_skipped: Vec<impact::SkippedChanged> = Vec::new();
@@ -308,16 +571,21 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
 
     for summary in &files {
         let fd = &summary.file_diff;
+        let is_rs_new = fd.new_path.ends_with(".rs");
+        let is_rs_old = fd.old_path.ends_with(".rs");
+        let is_js_new = !fd.new_path.is_empty() && git::is_js_ts_source_path(&fd.new_path);
+        let is_js_old = !fd.old_path.is_empty() && git::is_js_ts_source_path(&fd.old_path);
 
         // New-side changed functions.
-        if !summary.new_changed.is_empty() && fd.new_path.ends_with(".rs") {
+        if !summary.new_changed.is_empty() && (is_rs_new || is_js_new) {
             let refs = impact::build_changed_refs(
                 &fd.new_path,
                 &summary.new_changed,
                 impact::DiffSide::New,
             );
             for r in refs {
-                if no_crates {
+                // Only Rust files require a discovered Cargo/Rust crate root.
+                if is_rs_new && no_crates {
                     extra_skipped.push(impact::SkippedChanged {
                         fn_name: r.fn_name,
                         file: r.file,
@@ -333,7 +601,7 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
 
         // Old-side changed functions (R14 §15.2): never fabricate DiffSide::New
         // references from old-commit line numbers.
-        if !summary.old_changed.is_empty() && fd.old_path.ends_with(".rs") {
+        if !summary.old_changed.is_empty() && (is_rs_old || is_js_old) {
             if fd.status == git::DiffStatus::Deleted {
                 for f in &summary.old_changed {
                     extra_skipped.push(impact::SkippedChanged {
@@ -344,7 +612,7 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
                         candidates: Vec::new(),
                     });
                 }
-            } else if no_crates {
+            } else if is_rs_old && no_crates {
                 for f in &summary.old_changed {
                     extra_skipped.push(impact::SkippedChanged {
                         fn_name: f.name.clone(),
@@ -417,24 +685,68 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
 
     // --- 3. Phase 3: Risk evidence collection & scoring --------------------
     let phase3 = if req.include_risk {
-        Some(run_phase3_risk(
+        Some(run_phase3_risk_with_coverage(
             &req.repo_path,
             &req.target_ref,
             &files,
             &rs_files,
+            &js_ts_files,
             &match_entries,
             &impact_result,
             &all_skipped,
+            &coverage,
         ))
     } else {
         None
     };
+
+    let mut resolved_edges: Vec<ResolvedEdgeSummary> = bundle
+        .graph
+        .edge_indices()
+        .filter_map(|edge_idx| {
+            let (src, dst) = bundle.graph.edge_endpoints(edge_idx)?;
+            let edge = bundle.graph.edge_weight(edge_idx)?;
+            let caller = bundle.graph.node_weight(src)?;
+            let callee = bundle.graph.node_weight(dst)?;
+            Some(ResolvedEdgeSummary {
+                caller_id: caller.id.clone(),
+                callee_id: callee.id.clone(),
+                call_site_file: edge.call_site_file.clone(),
+                call_site_start_line: edge.call_site_start_line,
+                call_site_start_col: edge.call_site_start_col,
+                call_site_end_line: edge.call_site_end_line,
+                call_site_end_col: edge.call_site_end_col,
+                resolution_method: edge.resolution_method.clone(),
+            })
+        })
+        .collect();
+    resolved_edges.sort_by(|a, b| {
+        (
+            &a.caller_id,
+            &a.callee_id,
+            &a.call_site_file,
+            a.call_site_start_line,
+            a.call_site_start_col,
+            a.call_site_end_line,
+            a.call_site_end_col,
+        )
+            .cmp(&(
+                &b.caller_id,
+                &b.callee_id,
+                &b.call_site_file,
+                b.call_site_start_line,
+                b.call_site_start_col,
+                b.call_site_end_line,
+                b.call_site_end_col,
+            ))
+    });
 
     let phase2 = Phase2Analysis {
         snapshot_ref: bundle.snapshot_ref,
         crate_root_count: crate_roots.len(),
         node_count: bundle.graph.node_count(),
         edge_count: bundle.graph.edge_count(),
+        resolved_edges,
         ownership_map,
         match_entries,
         impact_result,
@@ -447,12 +759,252 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
         base_ref: req.base_ref.clone(),
         target_ref: req.target_ref.clone(),
         any_changed_files: true,
+        coverage,
         files,
         total_changed_functions,
         files_with_function_hits,
         phase2: Some(phase2),
         phase3,
     })
+}
+
+/// Collect Phase 3 evidence and compute the deterministic [`scorer::RiskAssessment`]
+/// with honest language-coverage handling.
+#[allow(clippy::too_many_arguments)]
+pub fn run_phase3_risk_with_coverage(
+    repo_path: &Path,
+    target_ref: &str,
+    files: &[FileAnalysis],
+    rs_files: &[String],
+    js_ts_files: &[String],
+    match_entries: &[(impact::ChangedFunctionRef, impact::MatchResult)],
+    impact_result: &impact::ImpactResult,
+    all_skipped: &[impact::SkippedChanged],
+    coverage: &AnalysisCoverage,
+) -> Phase3Analysis {
+    // When files changed but zero matched a supported static analyzer, never
+    // report Low risk or zero fan-out/depth as measured evidence.
+    if coverage.analysis_status == AnalysisStatus::NoSupportedFiles {
+        let signals = scorer::ScoringSignals {
+            fan_out: None,
+            depth: None,
+            churn: None,
+            test_protection: None,
+            summary_facts: scorer::RiskSummaryFacts {
+                matched_changed_function_count: 0,
+                changed_file_count: 0,
+                unique_impacted_function_count: 0,
+                max_impact_depth: 0,
+                unresolved_call_count: impact_result.unresolved_calls.len(),
+                skipped_change_count: all_skipped.len(),
+            },
+        };
+        let assessment = scorer::score_from_signals(&signals);
+        let collection_caveats = vec![format!(
+            "No supported source files were analyzed: all {} changed file(s) use unsupported languages/file types. Impact, churn, and test-protection signals are marked Unavailable rather than zero.",
+            coverage.unsupported_file_count
+        )];
+        return Phase3Analysis {
+            assessment,
+            collection_caveats,
+        };
+    }
+
+    let target_files: BTreeSet<String> = files
+        .iter()
+        .filter(|s| s.file_diff.status != git::DiffStatus::Deleted)
+        .filter(|s| {
+            s.file_diff.new_path.ends_with(".rs")
+                || git::is_js_ts_source_path(&s.file_diff.new_path)
+        })
+        .map(|s| s.file_diff.new_path.clone())
+        .collect();
+
+    let mut matched_ids: BTreeSet<parser::SymbolId> = BTreeSet::new();
+    let mut changed_fn_names: BTreeSet<String> = BTreeSet::new();
+    for (cref, m) in match_entries {
+        match m {
+            impact::MatchResult::Confirmed(id) | impact::MatchResult::Probable(id) => {
+                matched_ids.insert(id.clone());
+                changed_fn_names.insert(cref.fn_name.clone());
+            }
+            impact::MatchResult::Ambiguous(_) | impact::MatchResult::NotFound => {}
+        }
+    }
+
+    let mut collection_caveats: Vec<String> = Vec::new();
+    if coverage.analysis_status == AnalysisStatus::Partial {
+        collection_caveats.push(format!(
+            "Partial language coverage: {} of {} changed file(s) were analyzed; {} file(s) use unsupported languages/file types and were excluded from impact and risk calculations.",
+            coverage.analyzed_file_count,
+            coverage.total_changed_files,
+            coverage.unsupported_file_count
+        ));
+    }
+
+    let impact_unavailable = matched_ids.is_empty() && !all_skipped.is_empty();
+    let (fan_out, depth) = if impact_unavailable {
+        let has_discovery_skip = all_skipped.iter().any(|s| {
+            matches!(
+                s.reason,
+                impact::SkippedReason::CrateNotDiscovered
+                    | impact::SkippedReason::ModuleOwnershipUnverified
+            )
+        });
+        let msg = if has_discovery_skip {
+            "Impact evidence (fan-out and depth) is unavailable because no changed functions were matched and crate/graph discovery skipped the relevant changes."
+        } else {
+            "Impact evidence (fan-out and depth) is unavailable because no changed functions were matched and all changed items were skipped."
+        };
+        collection_caveats.push(msg.to_string());
+        (None, None)
+    } else {
+        (
+            Some(collect_fan_out_signal(impact_result)),
+            Some(collect_depth_signal(impact_result)),
+        )
+    };
+
+    let (churn, churn_note) = collect_churn_signal(repo_path, target_ref, &target_files);
+    if let Some(note) = churn_note {
+        collection_caveats.push(note);
+    }
+
+    let (test_protection, test_note) = collect_test_protection_signal_multilang(
+        repo_path,
+        target_ref,
+        rs_files,
+        js_ts_files,
+        &target_files,
+        &changed_fn_names,
+    );
+    if let Some(note) = test_note {
+        collection_caveats.push(note);
+    }
+
+    let unique_impacted_function_count = fan_out.as_ref().map_or(0, |f| f.unique_impacted_count);
+    let max_impact_depth = depth.as_ref().map_or(0, |d| d.max_impact_depth);
+
+    let signals = scorer::ScoringSignals {
+        fan_out,
+        depth,
+        churn,
+        test_protection,
+        summary_facts: scorer::RiskSummaryFacts {
+            matched_changed_function_count: matched_ids.len(),
+            changed_file_count: target_files.len(),
+            unique_impacted_function_count,
+            max_impact_depth,
+            unresolved_call_count: impact_result.unresolved_calls.len(),
+            skipped_change_count: all_skipped.len(),
+        },
+    };
+
+    let assessment = scorer::score_from_signals(&signals);
+    Phase3Analysis {
+        assessment,
+        collection_caveats,
+    }
+}
+
+fn collect_test_protection_signal_multilang(
+    repo_path: &Path,
+    target_ref: &str,
+    rs_files: &[String],
+    _js_ts_files: &[String],
+    target_files: &BTreeSet<String>,
+    changed_fn_names: &BTreeSet<String>,
+) -> (Option<scorer::TestProtectionSignal>, Option<String>) {
+    let rs_targets: BTreeSet<String> = target_files
+        .iter()
+        .filter(|p| p.ends_with(".rs"))
+        .cloned()
+        .collect();
+    let js_targets: BTreeSet<String> = target_files
+        .iter()
+        .filter(|p| git::is_js_ts_source_path(p))
+        .cloned()
+        .collect();
+
+    if js_targets.is_empty() {
+        return collect_test_protection_signal(
+            repo_path,
+            target_ref,
+            rs_files,
+            &rs_targets,
+            changed_fn_names,
+        );
+    }
+
+    let mut has_inline_tests = false;
+    let mut repo_has_tests = false;
+    let mut associated_files: BTreeSet<String> = BTreeSet::new();
+
+    if !rs_targets.is_empty() {
+        let (rs_sig, rs_note) = collect_test_protection_signal(
+            repo_path,
+            target_ref,
+            rs_files,
+            &rs_targets,
+            changed_fn_names,
+        );
+        if let Some(sig) = rs_sig {
+            has_inline_tests |= sig.has_inline_tests;
+            repo_has_tests |= sig.repo_has_tests;
+            associated_files.extend(sig.associated_integration_test_files);
+        } else {
+            return (None, rs_note);
+        }
+    }
+
+    let js_test_files = match git::list_js_ts_test_files(repo_path, target_ref) {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                None,
+                Some(format!(
+                    "JS/TS test file enumeration failed and was marked Unavailable: {e:#}"
+                )),
+            );
+        }
+    };
+    if !js_test_files.is_empty() {
+        repo_has_tests = true;
+    }
+
+    let mut target_tokens: BTreeSet<String> = BTreeSet::new();
+    for file in &js_targets {
+        if let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+            && !matches!(stem, "index" | "main" | "app")
+        {
+            target_tokens.insert(stem.to_string());
+        }
+    }
+    for name in changed_fn_names {
+        if !matches!(name.as_str(), "default" | "constructor" | "render") {
+            target_tokens.insert(name.clone());
+        }
+    }
+
+    if !target_tokens.is_empty() {
+        for test_file in &js_test_files {
+            if let Ok(src) = git::read_blob(repo_path, target_ref, test_file) {
+                let idents = extract_code_identifiers(&src);
+                if target_tokens.iter().any(|tok| idents.contains(tok)) {
+                    associated_files.insert(test_file.clone());
+                }
+            }
+        }
+    }
+
+    (
+        Some(scorer::TestProtectionSignal {
+            has_inline_tests,
+            associated_integration_test_files: associated_files.into_iter().collect(),
+            repo_has_tests,
+        }),
+        None,
+    )
 }
 
 /// Collect Phase 3 evidence and compute the deterministic [`scorer::RiskAssessment`].

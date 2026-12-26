@@ -597,3 +597,506 @@ async fn analyze_unsupported_content_type_returns_415() {
     assert_eq!(body["error"]["code"], "UNSUPPORTED_MEDIA_TYPE");
     assert!(body["error"]["message"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn analyze_exports_resolved_edges_even_when_all_callers_also_changed() {
+    let repo = TestRepo::new();
+    repo.write(
+        "src/lib.rs",
+        "mod helper;\npub fn entry() {\n    helper::work();\n}\n",
+    );
+    repo.write("src/helper.rs", "pub fn work() {}\n");
+    let base = repo.commit("base");
+
+    // Modify both caller and callee in the same commit range.
+    repo.write(
+        "src/lib.rs",
+        "mod helper;\npub fn entry() {\n    helper::work();\n    let _x = 1;\n}\n",
+    );
+    repo.write("src/helper.rs", "pub fn work() {\n    let _y = 2;\n}\n");
+    let target = repo.commit("modify both");
+
+    let app = build_router(AppState::default());
+    let payload = json!({
+        "repo_path": repo.path().to_str().unwrap(),
+        "base_ref": base,
+        "target_ref": target,
+    })
+    .to_string();
+
+    let (status, body) = send_json(app, Method::POST, "/api/analyze", Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // No unchanged external callers exist, so reverse BFS impact arrays are empty.
+    assert_eq!(body["directly_impacted"].as_array().unwrap().len(), 0);
+    assert_eq!(body["indirectly_impacted"].as_array().unwrap().len(), 0);
+    // Yet the verified cross-file edge entry -> helper::work is exported faithfully.
+    let edges = body["resolved_edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "{body}");
+    assert_eq!(body["graph_stats"]["edge_count"], 1);
+    assert_eq!(edges[0]["caller"]["fn_name"], "entry");
+    assert_eq!(edges[0]["callee"]["fn_name"], "work");
+    assert_eq!(edges[0]["call_site"]["file"], "src/lib.rs");
+    assert_eq!(edges[0]["resolution_method"], "UnambiguousFreeCall");
+}
+
+#[tokio::test]
+async fn discover_normal_repo_refresh_and_uncommitted_changes() {
+    let repo = TestRepo::new();
+    repo.write("src/lib.rs", "pub fn a() {}\n");
+    let c1 = repo.commit("initial commit");
+    repo.write("src/lib.rs", "pub fn a() { let _x = 1; }\n");
+    let c2 = repo.commit("second commit");
+
+    let payload = json!({ "repo_path": repo.path().to_str().unwrap() }).to_string();
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["is_empty"], false);
+    assert_eq!(body["detached_head"], false);
+    assert_eq!(body["working_tree_dirty"], false);
+    assert_eq!(body["head_commit"]["hash"], c2);
+    assert_eq!(body["recent_commits"].as_array().unwrap().len(), 2);
+    assert_eq!(body["suggested_comparison"]["base_hash"], c1);
+    assert_eq!(body["suggested_comparison"]["target_hash"], c2);
+    assert_eq!(
+        body["suggested_comparison"]["label"],
+        "Previous Commit → Current HEAD"
+    );
+
+    // Add a new commit and an uncommitted change, then refresh discovery.
+    repo.write("src/lib.rs", "pub fn a() { let _x = 2; }\n");
+    let c3 = repo.commit("third commit");
+    std::fs::write(repo.path().join("README.md"), "uncommitted\n").unwrap();
+
+    let (status2, body2) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK, "{body2}");
+    assert_eq!(body2["head_commit"]["hash"], c3);
+    assert_eq!(body2["suggested_comparison"]["base_hash"], c2);
+    assert_eq!(body2["suggested_comparison"]["target_hash"], c3);
+    assert_eq!(body2["working_tree_dirty"], true);
+    assert!(body2["working_tree_changed_count"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn discover_branch_switch_and_detached_head() {
+    let repo = TestRepo::new();
+    repo.write("src/lib.rs", "pub fn a() {}\n");
+    let c1 = repo.commit("base");
+    let c1_oid = git2::Oid::from_str(&c1).unwrap();
+    let c1_commit = repo.repo.find_commit(c1_oid).unwrap();
+    repo.repo.branch("feature", &c1_commit, false).unwrap();
+    repo.repo.set_head("refs/heads/feature").unwrap();
+    repo.write("src/lib.rs", "pub fn a() { let _f = 1; }\n");
+    let c2 = repo.commit("feature work");
+
+    let payload = json!({ "repo_path": repo.path().to_str().unwrap() }).to_string();
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["current_branch"], "feature");
+    assert_eq!(body["detached_head"], false);
+    assert_eq!(body["head_commit"]["hash"], c2);
+    assert!(body["branches"].as_array().unwrap().len() >= 2);
+
+    // Switch to detached HEAD.
+    repo.repo.set_head_detached(c1_oid).unwrap();
+    let (status2, body2) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK, "{body2}");
+    assert_eq!(body2["detached_head"], true);
+    assert!(body2["current_branch"].is_null());
+    assert_eq!(body2["head_commit"]["hash"], c1);
+}
+
+#[tokio::test]
+async fn discover_initial_commit_empty_repo_and_invalid_path() {
+    // 1. Empty repository
+    let empty = TestRepo::new();
+    let (s_empty, b_empty) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(json!({ "repo_path": empty.path().to_str().unwrap() }).to_string()),
+    )
+    .await;
+    assert_eq!(s_empty, StatusCode::OK, "{b_empty}");
+    assert_eq!(b_empty["is_empty"], true);
+    assert!(b_empty["head_commit"].is_null());
+    assert!(b_empty["suggested_comparison"].is_null());
+    assert_eq!(b_empty["recent_commits"].as_array().unwrap().len(), 0);
+
+    // 2. Initial commit (no parent)
+    empty.write("src/lib.rs", "pub fn init() {}\n");
+    let _c1 = empty.commit("only commit");
+    let (s_init, b_init) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(json!({ "repo_path": empty.path().to_str().unwrap() }).to_string()),
+    )
+    .await;
+    assert_eq!(s_init, StatusCode::OK, "{b_init}");
+    assert_eq!(b_init["is_empty"], false);
+    assert_eq!(b_init["head_commit"]["is_initial"], true);
+    assert!(b_init["suggested_comparison"].is_null());
+
+    // 3. Invalid path
+    let (s_bad, b_bad) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(json!({ "repo_path": "Z:/does/not/exist/changelens" }).to_string()),
+    )
+    .await;
+    assert_eq!(s_bad, StatusCode::BAD_REQUEST, "{b_bad}");
+    assert_eq!(b_bad["error"]["code"], "INVALID_REPO_PATH");
+}
+
+#[tokio::test]
+async fn discover_merge_commit_uses_first_parent() {
+    let repo = TestRepo::new();
+    repo.write("src/lib.rs", "pub fn base() {}\n");
+    let base = repo.commit("base");
+    let base_oid = git2::Oid::from_str(&base).unwrap();
+    let base_commit = repo.repo.find_commit(base_oid).unwrap();
+
+    // Advance main/default branch (first parent).
+    repo.write("src/lib.rs", "pub fn base() { let _m = 1; }\n");
+    let p1 = repo.commit("main change");
+    let p1_oid = git2::Oid::from_str(&p1).unwrap();
+    let p1_commit = repo.repo.find_commit(p1_oid).unwrap();
+
+    // Create side branch commit (second parent).
+    repo.repo.branch("side", &base_commit, false).unwrap();
+    let sig = repo.repo.signature().unwrap();
+    let side_tree = {
+        let mut idx = repo.repo.index().unwrap();
+        std::fs::write(repo.path().join("side.rs"), "pub fn s() {}\n").unwrap();
+        idx.add_path(Path::new("side.rs")).unwrap();
+        idx.write().unwrap();
+        let oid = idx.write_tree().unwrap();
+        repo.repo.find_tree(oid).unwrap()
+    };
+    let side_oid = repo
+        .repo
+        .commit(
+            Some("refs/heads/side"),
+            &sig,
+            &sig,
+            "side change",
+            &side_tree,
+            &[&base_commit],
+        )
+        .unwrap();
+    let side_commit = repo.repo.find_commit(side_oid).unwrap();
+
+    // Merge commit on HEAD with parents [p1, side].
+    let merge_tree = {
+        let mut idx = repo.repo.index().unwrap();
+        let oid = idx.write_tree().unwrap();
+        repo.repo.find_tree(oid).unwrap()
+    };
+    let merge_oid = repo
+        .repo
+        .commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "merge side",
+            &merge_tree,
+            &[&p1_commit, &side_commit],
+        )
+        .unwrap();
+
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(json!({ "repo_path": repo.path().to_str().unwrap() }).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["head_commit"]["hash"], merge_oid.to_string());
+    assert_eq!(body["head_commit"]["is_merge"], true);
+    assert_eq!(body["suggested_comparison"]["is_merge_commit"], true);
+    assert_eq!(body["suggested_comparison"]["base_hash"], p1);
+    assert_eq!(
+        body["suggested_comparison"]["label"],
+        "First Parent → Merge HEAD"
+    );
+}
+
+#[tokio::test]
+async fn legacy_local_endpoints_reject_github_urls_explicitly() {
+    let url = "https://github.com/sindhujamerugu/AI-Incident-Response-Agent";
+
+    let (s1, b1) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/repo/discover",
+        Some(json!({ "repo_path": url }).to_string()),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::BAD_REQUEST, "{b1}");
+    assert_eq!(b1["error"]["code"], "INVALID_GITHUB_URL_ON_LOCAL_ENDPOINT");
+
+    let (s2, b2) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(
+            json!({
+                "repo_path": url,
+                "base_ref": "HEAD~1",
+                "target_ref": "HEAD"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::BAD_REQUEST, "{b2}");
+    assert_eq!(b2["error"]["code"], "INVALID_GITHUB_URL_ON_LOCAL_ENDPOINT");
+}
+
+#[tokio::test]
+async fn unsupported_only_diff_reports_no_supported_files_and_unknown_risk() {
+    let repo = TestRepo::new();
+    repo.write("app.py", "def run():\n    return 1\n");
+    repo.write("styles.css", "body { color: black; }\n");
+    repo.write("README.md", "# Demo\n");
+    repo.commit("base");
+
+    repo.write("app.py", "def run():\n    return 2\n");
+    repo.write("styles.css", "body { color: white; }\n");
+    repo.write("README.md", "# Updated Demo\n");
+    repo.commit("target");
+
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(
+            json!({
+                "repo_path": repo.path().to_str().unwrap(),
+                "base_ref": "HEAD~1",
+                "target_ref": "HEAD",
+                "include_graph": true,
+                "include_risk": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["metadata"]["any_changed_files"], true);
+    assert_eq!(
+        body["analysis_coverage"]["analysis_status"],
+        "NoSupportedFiles"
+    );
+    assert_eq!(body["analysis_coverage"]["total_changed_files"], 3);
+    assert_eq!(body["analysis_coverage"]["analyzed_file_count"], 0);
+    assert_eq!(body["analysis_coverage"]["unsupported_file_count"], 3);
+    assert!(body["risk_assessment"]["score"].is_null());
+    assert_eq!(body["risk_assessment"]["level"], "Unknown");
+    assert_eq!(body["risk_assessment"]["data_completeness_pct"], 0);
+    for f in body["risk_assessment"]["factors"].as_array().unwrap() {
+        assert_eq!(
+            f["status"], "Unavailable",
+            "factor must be Unavailable: {f}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn js_ts_end_to_end_impact_added_modified_deleted_renamed_and_partial() {
+    let repo = TestRepo::new();
+    repo.write("package.json", "{}");
+    repo.write(
+        "src/api.js",
+        "export async function getIncidents() {\n  return [];\n}\nexport function obsolete() {\n  return 0;\n}\n",
+    );
+    repo.write(
+        "src/service.ts",
+        "import { getIncidents } from './api';\nexport function loadBoard() {\n  return getIncidents();\n}\n",
+    );
+    repo.write(
+        "src/DashboardPage.tsx",
+        "import { loadBoard } from './service';\nexport const DashboardPage = () => {\n  return loadBoard();\n};\n",
+    );
+    repo.write(
+        "src/legacy.js",
+        "export function removedFn() { return 1; }\n",
+    );
+    repo.write("src/oldUtil.js", "export function util() { return 1; }\n");
+    repo.write("src/app.css", "body { margin: 0; }\n");
+    let base_sha = repo.commit("base");
+
+    repo.write(
+        "src/api.js",
+        "export async function getIncidents() {\n  return ['updated'];\n}\nexport function addedHelper() {\n  return 42;\n}\n",
+    );
+    repo.write("src/newUtil.js", "export function util() { return 1; }\n");
+    repo.write(
+        "src/added.jsx",
+        "export function AddedComp() { return null; }\n",
+    );
+    repo.write("src/app.css", "body { margin: 8px; }\n");
+    std::fs::remove_file(repo.path().join("src/legacy.js")).unwrap();
+    std::fs::remove_file(repo.path().join("src/oldUtil.js")).unwrap();
+    {
+        let mut idx = repo.repo.index().unwrap();
+        idx.remove_path(Path::new("src/legacy.js")).unwrap();
+        idx.remove_path(Path::new("src/oldUtil.js")).unwrap();
+        idx.write().unwrap();
+    }
+    let target_sha = repo.commit("target");
+
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(
+            json!({
+                "repo_path": repo.path().to_str().unwrap(),
+                "base_ref": base_sha,
+                "target_ref": target_sha,
+                "include_graph": true,
+                "include_risk": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["analysis_coverage"]["analysis_status"], "Partial");
+    assert_eq!(body["analysis_coverage"]["unsupported_file_count"], 1);
+    assert_eq!(
+        body["analysis_coverage"]["unsupported_files"][0]["new_path"],
+        "src/app.css"
+    );
+
+    let file_statuses: Vec<(&str, &str)> = body["changed_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let p = if f["new_path"].as_str().unwrap().is_empty() {
+                f["old_path"].as_str().unwrap()
+            } else {
+                f["new_path"].as_str().unwrap()
+            };
+            (p, f["status"].as_str().unwrap())
+        })
+        .collect();
+    assert!(
+        file_statuses.contains(&("src/api.js", "Modified")),
+        "{file_statuses:?}"
+    );
+    assert!(
+        file_statuses.contains(&("src/added.jsx", "Added")),
+        "{file_statuses:?}"
+    );
+    assert!(
+        file_statuses.contains(&("src/legacy.js", "Deleted")),
+        "{file_statuses:?}"
+    );
+    assert!(
+        file_statuses.contains(&("src/newUtil.js", "Renamed")),
+        "{file_statuses:?}"
+    );
+
+    let direct: Vec<&str> = body["directly_impacted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["symbol"]["fn_name"].as_str().unwrap())
+        .collect();
+    let indirect: Vec<&str> = body["indirectly_impacted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["symbol"]["fn_name"].as_str().unwrap())
+        .collect();
+    assert!(
+        direct.contains(&"loadBoard"),
+        "expected direct impact loadBoard: {body}"
+    );
+    assert!(
+        indirect.contains(&"DashboardPage"),
+        "expected indirect impact DashboardPage: {body}"
+    );
+    assert!(body["risk_assessment"]["score"].as_u64().is_some());
+}
+
+#[tokio::test]
+async fn real_ai_incident_response_agent_snapshot_if_cached() {
+    let bare = std::path::Path::new(
+        ".changelens-cache/public/sindhujamerugu__AI-Incident-Response-Agent.git",
+    );
+    if !bare.exists() {
+        return;
+    }
+
+    let (status, body) = send_json(
+        build_router(AppState::default()),
+        Method::POST,
+        "/api/analyze",
+        Some(
+            json!({
+                "repo_path": bare.to_str().unwrap(),
+                "base_ref": "caae06b096edd77cba7cbc258bae7837a2a31a63",
+                "target_ref": "0534a6702b5a8c08184e68af1478e1f44827635b",
+                "include_graph": true,
+                "include_risk": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["analysis_coverage"]["total_changed_files"], 21);
+    assert_eq!(body["analysis_coverage"]["analyzed_file_count"], 20);
+    assert_eq!(body["analysis_coverage"]["unsupported_file_count"], 1);
+    assert_eq!(body["analysis_coverage"]["analysis_status"], "Partial");
+    assert_eq!(
+        body["analysis_coverage"]["unsupported_files"][0]["new_path"],
+        "frontend/src/index.css"
+    );
+
+    let edges = body["resolved_edges"].as_array().unwrap();
+    let has_dashboard_to_get_incidents = edges.iter().any(|e| {
+        e["caller"]["file"] == "frontend/src/pages/DashboardPage.jsx"
+            && e["caller"]["fn_name"] == "DashboardPage"
+            && e["callee"]["file"] == "frontend/src/services/api.js"
+            && e["callee"]["fn_name"] == "getIncidents"
+    });
+    assert!(
+        has_dashboard_to_get_incidents,
+        "expected DashboardPage.jsx -> api.js::getIncidents edge; total edges = {}",
+        edges.len()
+    );
+}

@@ -6,8 +6,10 @@
 pub mod api;
 pub mod diff;
 pub mod git;
+pub mod github;
 pub mod graph;
 pub mod impact;
+pub mod lang_js;
 pub mod parser;
 pub mod pipeline;
 pub mod scorer;

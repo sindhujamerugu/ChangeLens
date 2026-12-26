@@ -105,6 +105,30 @@ fn run_to_writer(cli: &Cli, out: &mut impl Write) -> Result<()> {
         return Ok(());
     }
 
+    if report.coverage.analysis_status == changelens::pipeline::AnalysisStatus::NoSupportedFiles {
+        writeln!(
+            out,
+            "No supported source files changed ({} unsupported changed file(s) skipped).",
+            report.coverage.unsupported_file_count
+        )?;
+        for u in &report.coverage.unsupported_files {
+            let p = if u.new_path.is_empty() {
+                &u.old_path
+            } else {
+                &u.new_path
+            };
+            writeln!(out, "  - {p}: {}", u.reason)?;
+        }
+    } else if report.coverage.analysis_status == changelens::pipeline::AnalysisStatus::Partial {
+        writeln!(
+            out,
+            "Coverage: partial ({}/{} changed files analyzed; {} unsupported file(s) skipped).",
+            report.coverage.analyzed_file_count,
+            report.coverage.total_changed_files,
+            report.coverage.unsupported_file_count
+        )?;
+    }
+
     // --- Phase 1 display ---------------------------------------------------
     for summary in &report.files {
         let file_diff = &summary.file_diff;

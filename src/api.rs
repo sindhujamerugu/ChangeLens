@@ -4,18 +4,25 @@
 //! - `GET /health` — server health and application version.
 //! - `POST /api/analyze` — commit-based change, impact, and risk analysis.
 
-use crate::git::{ChurnStatus, DiffStatus, LineRange};
-use crate::graph::{FileOwnership, ModuleDiagnostic};
+use crate::git::{
+    self, BranchInfo, ChurnStatus, CommitInfo, DiffStatus, LineRange, RepoDiscovery,
+    SuggestedComparison,
+};
+use crate::github::{self, GitHubError, GitHubState, GitHubStatusDto};
+use crate::graph::{FileOwnership, ModuleDiagnostic, ResolutionMethod};
 use crate::impact::{CallStep, DiffSide, ImpactedFunction, MatchResult, SkippedChanged};
 use crate::parser::{CallKind, CrateConfidence, ImplContext, ModuleResolutionStatus, SymbolId};
-use crate::pipeline::{self, AnalysisError, AnalysisReport, AnalyzeRequest, FunctionChangeKind};
+use crate::pipeline::{
+    self, AnalysisCoverage, AnalysisError, AnalysisReport, AnalysisStatus, AnalyzeRequest,
+    FunctionChangeKind, LanguageFileCount, UnsupportedChangedFile,
+};
 use crate::scorer::{
     EvidenceStatus, RiskAssessment, RiskEvidence, RiskFactor, RiskLevel, SignalNature,
 };
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -33,13 +40,19 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 #[derive(Clone)]
 pub struct AppState {
     concurrency_limit: Arc<Semaphore>,
+    pub github: GitHubState,
 }
 
 impl AppState {
     pub fn new(max_concurrency: usize) -> Self {
+        Self::with_github(max_concurrency, GitHubState::default())
+    }
+
+    pub fn with_github(max_concurrency: usize, github: GitHubState) -> Self {
         let limit = max_concurrency.max(1);
         AppState {
             concurrency_limit: Arc::new(Semaphore::new(limit)),
+            github,
         }
     }
 }
@@ -54,14 +67,247 @@ impl Default for AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/api/github/status", get(github_status_handler))
+        .route("/api/github/auth/start", get(github_auth_start_handler))
+        .route("/api/github/callback", get(github_callback_handler))
+        .route("/api/github/logout", post(github_logout_handler))
+        .route("/api/github/repos", get(github_repos_handler))
+        .route("/api/github/repo/discover", post(github_discover_handler))
+        .route("/api/github/analyze", post(github_analyze_handler))
+        .route("/api/repo/discover", post(discover_repo_handler))
         .route("/api/analyze", post(analyze_handler))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GitHubReposQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default = "default_page")]
+    pub page: u32,
+    #[serde(default = "default_per_page")]
+    pub per_page: u32,
+}
+
+fn default_page() -> u32 {
+    1
+}
+
+fn default_per_page() -> u32 {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitHubCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitHubDiscoverApiRequest {
+    pub repo_url: Option<String>,
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitHubAnalyzeApiRequest {
+    pub owner: String,
+    pub repo: String,
+    pub branch: String,
+    pub base_sha: String,
+    pub target_sha: String,
+    #[serde(default = "default_true")]
+    pub include_graph: bool,
+    #[serde(default = "default_true")]
+    pub include_risk: bool,
+}
+
+fn map_github_error(err: GitHubError) -> Response {
+    match err {
+        GitHubError::OAuthNotConfigured(msg) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GITHUB_OAUTH_NOT_CONFIGURED",
+            msg,
+        ),
+        GitHubError::InvalidInput(msg) => {
+            error_response(StatusCode::BAD_REQUEST, "INVALID_GITHUB_REQUEST", msg)
+        }
+        GitHubError::Unauthorized(msg) => {
+            error_response(StatusCode::UNAUTHORIZED, "GITHUB_UNAUTHORIZED", msg)
+        }
+        GitHubError::Forbidden(msg) => {
+            error_response(StatusCode::FORBIDDEN, "GITHUB_FORBIDDEN", msg)
+        }
+        GitHubError::NotFound(msg) => {
+            error_response(StatusCode::NOT_FOUND, "GITHUB_NOT_FOUND", msg)
+        }
+        GitHubError::EmptyRepository(msg) => {
+            error_response(StatusCode::CONFLICT, "GITHUB_EMPTY_REPO", msg)
+        }
+        GitHubError::RateLimited(msg) => {
+            error_response(StatusCode::TOO_MANY_REQUESTS, "GITHUB_RATE_LIMITED", msg)
+        }
+        GitHubError::Upstream(msg) => {
+            error_response(StatusCode::BAD_GATEWAY, "GITHUB_UPSTREAM_ERROR", msg)
+        }
+    }
+}
+
+fn resolve_owner_repo(req: &GitHubDiscoverApiRequest) -> Result<(String, String), GitHubError> {
+    if let Some(ref url) = req.repo_url
+        && !url.trim().is_empty()
+    {
+        return github::parse_github_url(url);
+    }
+    match (req.owner.as_deref(), req.repo.as_deref()) {
+        (Some(owner), Some(repo)) => {
+            github::validate_repo_segment(owner.trim(), "owner")?;
+            github::validate_repo_segment(repo.trim(), "repo")?;
+            Ok((owner.trim().to_string(), repo.trim().to_string()))
+        }
+        _ => Err(GitHubError::InvalidInput(
+            "Provide a valid https://github.com/<owner>/<repo> URL or owner + repo.".to_string(),
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Request & error DTOs
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct RepoDiscoverApiRequest {
+    pub repo_path: String,
+    #[serde(default = "default_commit_limit")]
+    pub max_commits: usize,
+}
+
+fn default_commit_limit() -> usize {
+    git::DEFAULT_DISCOVERY_COMMIT_LIMIT
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommitInfoDto {
+    pub hash: String,
+    pub short_hash: String,
+    pub summary: String,
+    pub author: String,
+    pub timestamp: i64,
+    pub parent_hashes: Vec<String>,
+    pub is_merge: bool,
+    pub is_initial: bool,
+}
+
+impl From<&CommitInfo> for CommitInfoDto {
+    fn from(c: &CommitInfo) -> Self {
+        CommitInfoDto {
+            hash: c.hash.clone(),
+            short_hash: c.short_hash.clone(),
+            summary: c.summary.clone(),
+            author: c.author.clone(),
+            timestamp: c.timestamp,
+            parent_hashes: c.parent_hashes.clone(),
+            is_merge: c.is_merge,
+            is_initial: c.is_initial,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BranchInfoDto {
+    pub name: String,
+    pub is_head: bool,
+    pub head_hash: String,
+    pub head_short_hash: String,
+    pub head_summary: String,
+    pub parent_hash: Option<String>,
+    pub parent_short_hash: Option<String>,
+    pub parent_summary: Option<String>,
+}
+
+impl From<&BranchInfo> for BranchInfoDto {
+    fn from(b: &BranchInfo) -> Self {
+        BranchInfoDto {
+            name: b.name.clone(),
+            is_head: b.is_head,
+            head_hash: b.head_hash.clone(),
+            head_short_hash: b.head_short_hash.clone(),
+            head_summary: b.head_summary.clone(),
+            parent_hash: b.parent_hash.clone(),
+            parent_short_hash: b.parent_short_hash.clone(),
+            parent_summary: b.parent_summary.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SuggestedComparisonDto {
+    pub base_hash: String,
+    pub base_short_hash: String,
+    pub base_summary: String,
+    pub target_hash: String,
+    pub target_short_hash: String,
+    pub target_summary: String,
+    pub label: String,
+    pub is_merge_commit: bool,
+}
+
+impl From<&SuggestedComparison> for SuggestedComparisonDto {
+    fn from(s: &SuggestedComparison) -> Self {
+        SuggestedComparisonDto {
+            base_hash: s.base_hash.clone(),
+            base_short_hash: s.base_short_hash.clone(),
+            base_summary: s.base_summary.clone(),
+            target_hash: s.target_hash.clone(),
+            target_short_hash: s.target_short_hash.clone(),
+            target_summary: s.target_summary.clone(),
+            label: s.label.clone(),
+            is_merge_commit: s.is_merge_commit,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RepoDiscoveryDto {
+    pub repo_name: String,
+    pub repo_path: String,
+    pub is_empty: bool,
+    pub current_branch: Option<String>,
+    pub detached_head: bool,
+    pub head_commit: Option<CommitInfoDto>,
+    pub branches: Vec<BranchInfoDto>,
+    pub recent_commits: Vec<CommitInfoDto>,
+    pub working_tree_dirty: bool,
+    pub working_tree_changed_count: usize,
+    pub suggested_comparison: Option<SuggestedComparisonDto>,
+    pub warnings: Vec<String>,
+}
+
+impl From<&RepoDiscovery> for RepoDiscoveryDto {
+    fn from(d: &RepoDiscovery) -> Self {
+        RepoDiscoveryDto {
+            repo_name: d.repo_name.clone(),
+            repo_path: d.repo_path.clone(),
+            is_empty: d.is_empty,
+            current_branch: d.current_branch.clone(),
+            detached_head: d.detached_head,
+            head_commit: d.head_commit.as_ref().map(CommitInfoDto::from),
+            branches: d.branches.iter().map(BranchInfoDto::from).collect(),
+            recent_commits: d.recent_commits.iter().map(CommitInfoDto::from).collect(),
+            working_tree_dirty: d.working_tree_dirty,
+            working_tree_changed_count: d.working_tree_changed_count,
+            suggested_comparison: d
+                .suggested_comparison
+                .as_ref()
+                .map(SuggestedComparisonDto::from),
+            warnings: d.warnings.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct AnalyzeApiRequest {
@@ -139,17 +385,106 @@ fn map_analysis_error(err: AnalysisError) -> Response {
 #[derive(Debug, Serialize)]
 pub struct AnalyzeApiResponse {
     pub metadata: MetadataDto,
+    pub analysis_coverage: AnalysisCoverageDto,
     pub changed_files: Vec<ChangedFileDto>,
     pub changed_functions: Vec<ChangedFunctionDto>,
     pub graph_stats: Option<GraphStatsDto>,
     pub matched_changed_functions: Vec<MatchedChangedFunctionDto>,
     pub directly_impacted: Vec<ImpactedFunctionDto>,
     pub indirectly_impacted: Vec<ImpactedFunctionDto>,
+    pub resolved_edges: Vec<ResolvedEdgeDto>,
     pub unresolved_calls: Vec<UnresolvedCallDto>,
     pub skipped_changes: Vec<SkippedChangeDto>,
     pub module_diagnostics: Vec<ModuleDiagnosticDto>,
     pub risk_assessment: Option<RiskAssessmentDto>,
     pub caveats: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnsupportedChangedFileDto {
+    pub old_path: String,
+    pub new_path: String,
+    pub status: &'static str,
+    pub extension: String,
+    pub detected_language: String,
+    pub reason: String,
+}
+
+impl From<&UnsupportedChangedFile> for UnsupportedChangedFileDto {
+    fn from(u: &UnsupportedChangedFile) -> Self {
+        let status = match u.status {
+            DiffStatus::Added => "Added",
+            DiffStatus::Modified => "Modified",
+            DiffStatus::Deleted => "Deleted",
+            DiffStatus::Renamed => "Renamed",
+        };
+        UnsupportedChangedFileDto {
+            old_path: u.old_path.clone(),
+            new_path: u.new_path.clone(),
+            status,
+            extension: u.extension.clone(),
+            detected_language: u.detected_language.clone(),
+            reason: u.reason.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LanguageFileCountDto {
+    pub language: String,
+    pub changed_count: usize,
+    pub analyzed_count: usize,
+    pub unsupported_count: usize,
+}
+
+impl From<&LanguageFileCount> for LanguageFileCountDto {
+    fn from(l: &LanguageFileCount) -> Self {
+        LanguageFileCountDto {
+            language: l.language.clone(),
+            changed_count: l.changed_count,
+            analyzed_count: l.analyzed_count,
+            unsupported_count: l.unsupported_count,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AnalysisCoverageDto {
+    pub analysis_status: &'static str,
+    pub supported_languages: Vec<String>,
+    pub total_changed_files: usize,
+    pub analyzed_file_count: usize,
+    pub unsupported_file_count: usize,
+    pub language_counts: Vec<LanguageFileCountDto>,
+    pub unsupported_files: Vec<UnsupportedChangedFileDto>,
+}
+
+impl From<&AnalysisCoverage> for AnalysisCoverageDto {
+    fn from(c: &AnalysisCoverage) -> Self {
+        let analysis_status = match c.analysis_status {
+            AnalysisStatus::NoChanges => "NoChanges",
+            AnalysisStatus::NoSupportedFiles => "NoSupportedFiles",
+            AnalysisStatus::Partial => "Partial",
+            AnalysisStatus::Complete => "Complete",
+        };
+        AnalysisCoverageDto {
+            analysis_status,
+            supported_languages: c.supported_languages.clone(),
+            total_changed_files: c.total_changed_files,
+            analyzed_file_count: c.analyzed_file_count,
+            unsupported_file_count: c.unsupported_file_count,
+            language_counts: c
+                .language_counts
+                .iter()
+                .map(LanguageFileCountDto::from)
+                .collect(),
+            unsupported_files: c
+                .unsupported_files
+                .iter()
+                .map(UnsupportedChangedFileDto::from)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -309,6 +644,14 @@ impl From<&ImpactedFunction> for ImpactedFunctionDto {
             path_to_changed: imp.path_to_changed.iter().map(CallStepDto::from).collect(),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResolvedEdgeDto {
+    pub caller: SymbolIdDto,
+    pub callee: SymbolIdDto,
+    pub call_site: CallSiteDto,
+    pub resolution_method: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -587,6 +930,7 @@ fn map_report_to_response(report: &AnalysisReport) -> AnalyzeApiResponse {
     let mut matched_changed_functions = Vec::new();
     let mut directly_impacted = Vec::new();
     let mut indirectly_impacted = Vec::new();
+    let mut resolved_edges = Vec::new();
     let mut unresolved_calls = Vec::new();
     let mut skipped_changes = Vec::new();
     let mut module_diagnostics = Vec::new();
@@ -606,15 +950,19 @@ fn map_report_to_response(report: &AnalysisReport) -> AnalyzeApiResponse {
         });
 
         for (cref, m) in &p2.match_entries {
-            let ownership = match p2.ownership_map.get(&cref.file) {
-                Some(FileOwnership::OwnedBy(co))
-                    if co.crate_id.confidence == CrateConfidence::Heuristic =>
-                {
-                    "HeuristicCrate"
+            let ownership = if git::is_js_ts_source_path(&cref.file) {
+                "JsTsModule"
+            } else {
+                match p2.ownership_map.get(&cref.file) {
+                    Some(FileOwnership::OwnedBy(co))
+                        if co.crate_id.confidence == CrateConfidence::Heuristic =>
+                    {
+                        "HeuristicCrate"
+                    }
+                    Some(FileOwnership::OwnedBy(_)) => "Owned",
+                    Some(FileOwnership::SharedBy(_)) => "Shared",
+                    Some(FileOwnership::Unowned) | None => "Unowned",
                 }
-                Some(FileOwnership::OwnedBy(_)) => "Owned",
-                Some(FileOwnership::SharedBy(_)) => "Shared",
-                Some(FileOwnership::Unowned) | None => "Unowned",
             };
             let (match_status, matched_symbol, candidates) = match m {
                 MatchResult::Confirmed(id) => {
@@ -646,6 +994,24 @@ fn map_report_to_response(report: &AnalysisReport) -> AnalyzeApiResponse {
             } else if imp.path_to_changed.len() >= 2 {
                 indirectly_impacted.push(ImpactedFunctionDto::from(imp));
             }
+        }
+
+        for edge in &p2.resolved_edges {
+            resolved_edges.push(ResolvedEdgeDto {
+                caller: SymbolIdDto::from(&edge.caller_id),
+                callee: SymbolIdDto::from(&edge.callee_id),
+                call_site: CallSiteDto {
+                    file: edge.call_site_file.clone(),
+                    start_line: edge.call_site_start_line,
+                    start_col: edge.call_site_start_col,
+                    end_line: edge.call_site_end_line,
+                    end_col: edge.call_site_end_col,
+                },
+                resolution_method: match edge.resolution_method {
+                    ResolutionMethod::UnambiguousFreeCall => "UnambiguousFreeCall",
+                    ResolutionMethod::SelfMethodOnInherentImpl => "SelfMethodOnInherentImpl",
+                },
+            });
         }
 
         unresolved_calls = p2
@@ -687,6 +1053,21 @@ fn map_report_to_response(report: &AnalysisReport) -> AnalyzeApiResponse {
         map_risk_assessment(&p3.assessment, &p3.collection_caveats)
     });
 
+    let analysis_coverage = AnalysisCoverageDto::from(&report.coverage);
+    if report.coverage.analysis_status == AnalysisStatus::NoSupportedFiles {
+        caveats.push(format!(
+            "No supported source files were analyzed: all {} changed file(s) use unsupported languages/file types.",
+            report.coverage.unsupported_file_count
+        ));
+    } else if report.coverage.analysis_status == AnalysisStatus::Partial {
+        caveats.push(format!(
+            "Partial analysis coverage: {} of {} changed file(s) were analyzed; {} unsupported file(s) were skipped.",
+            report.coverage.analyzed_file_count,
+            report.coverage.total_changed_files,
+            report.coverage.unsupported_file_count
+        ));
+    }
+
     AnalyzeApiResponse {
         metadata: MetadataDto {
             version: env!("CARGO_PKG_VERSION"),
@@ -698,12 +1079,14 @@ fn map_report_to_response(report: &AnalysisReport) -> AnalyzeApiResponse {
             total_changed_functions: report.total_changed_functions,
             files_with_function_hits: report.files_with_function_hits,
         },
+        analysis_coverage,
         changed_files,
         changed_functions,
         graph_stats,
         matched_changed_functions,
         directly_impacted,
         indirectly_impacted,
+        resolved_edges,
         unresolved_calls,
         skipped_changes,
         module_diagnostics,
@@ -723,6 +1106,359 @@ async fn health_handler() -> Json<HealthResponse> {
     })
 }
 
+async fn github_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<GitHubStatusDto> {
+    let session = state.github.get_session(&headers).await;
+    Json(GitHubStatusDto {
+        oauth_configured: state.github.config.oauth.is_some(),
+        oauth_config_error: state.github.config.oauth_config_error.clone(),
+        connected: session.is_some(),
+        user: session.map(|(_, s)| s.user),
+    })
+}
+
+async fn github_auth_start_handler(State(state): State<AppState>) -> Response {
+    if state.github.config.oauth.is_none() {
+        let msg = state
+            .github
+            .config
+            .oauth_config_error
+            .clone()
+            .unwrap_or_else(|| {
+                "GitHub OAuth is not configured. Set GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, and GITHUB_OAUTH_REDIRECT_URI on the backend server."
+                    .to_string()
+            });
+        return map_github_error(GitHubError::OAuthNotConfigured(msg));
+    }
+    let oauth_state = match state.github.create_oauth_state().await {
+        Ok(s) => s,
+        Err(err) => return map_github_error(err),
+    };
+    match state.github.build_authorize_url(&oauth_state) {
+        Ok(url) => Redirect::temporary(&url).into_response(),
+        Err(err) => map_github_error(err),
+    }
+}
+
+async fn github_callback_handler(
+    State(state): State<AppState>,
+    Query(query): Query<GitHubCallbackQuery>,
+) -> Response {
+    let frontend_ws = format!("{}/workspace", state.github.config.frontend_url);
+    if query.error.is_some() {
+        return Redirect::temporary(&format!("{frontend_ws}?github_error=access_denied"))
+            .into_response();
+    }
+    let (Some(code), Some(oauth_state)) = (query.code, query.state) else {
+        return Redirect::temporary(&format!("{frontend_ws}?github_error=invalid_callback"))
+            .into_response();
+    };
+    if !state.github.consume_oauth_state(&oauth_state).await {
+        return Redirect::temporary(&format!("{frontend_ws}?github_error=invalid_state"))
+            .into_response();
+    }
+    let token = match state.github.exchange_code_for_token(&code).await {
+        Ok(t) => t,
+        Err(_) => {
+            return Redirect::temporary(&format!("{frontend_ws}?github_error=token_exchange"))
+                .into_response();
+        }
+    };
+    let user = match state.github.fetch_authenticated_user(&token).await {
+        Ok(u) => u,
+        Err(_) => {
+            return Redirect::temporary(&format!("{frontend_ws}?github_error=user_fetch"))
+                .into_response();
+        }
+    };
+    let session_id = match state.github.create_session(token, user).await {
+        Ok(id) => id,
+        Err(_) => {
+            return Redirect::temporary(&format!("{frontend_ws}?github_error=session_error"))
+                .into_response();
+        }
+    };
+    let secure = state
+        .github
+        .config
+        .oauth
+        .as_ref()
+        .is_some_and(|o| o.secure_cookies);
+    let cookie = github::build_session_cookie(&session_id, secure);
+    let mut resp = Redirect::temporary(&format!("{frontend_ws}?github=connected")).into_response();
+    if let Ok(val) = cookie.parse() {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn github_logout_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    state.github.delete_session(&headers).await;
+    let secure = state
+        .github
+        .config
+        .oauth
+        .as_ref()
+        .is_some_and(|o| o.secure_cookies);
+    let cookie = github::clear_session_cookie(secure);
+    let mut resp = (
+        StatusCode::OK,
+        Json(serde_json::json!({ "connected": false })),
+    )
+        .into_response();
+    if let Ok(val) = cookie.parse() {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn github_repos_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<GitHubReposQuery>,
+) -> Response {
+    let Some((_, session)) = state.github.get_session(&headers).await else {
+        return map_github_error(GitHubError::Unauthorized(
+            "Connect your GitHub account first to browse your repositories.".to_string(),
+        ));
+    };
+    match state
+        .github
+        .list_user_repos(&session, &query.q, query.page, query.per_page)
+        .await
+    {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(err) => map_github_error(err),
+    }
+}
+
+async fn github_discover_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<GitHubDiscoverApiRequest>, JsonRejection>,
+) -> Response {
+    let Json(body) = match payload {
+        Ok(p) => p,
+        Err(rejection) => {
+            let status = rejection.status();
+            let code = match status {
+                StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => "UNSUPPORTED_MEDIA_TYPE",
+                _ => "INVALID_JSON",
+            };
+            return error_response(status, code, rejection.body_text());
+        }
+    };
+    let (owner, repo) = match resolve_owner_repo(&body) {
+        Ok(pair) => pair,
+        Err(err) => return map_github_error(err),
+    };
+    let session = state.github.get_session(&headers).await.map(|(_, s)| s);
+    match state
+        .github
+        .discover_repo(session.as_ref(), &owner, &repo, body.branch.as_deref())
+        .await
+    {
+        Ok(discovery) => (StatusCode::OK, Json(discovery)).into_response(),
+        Err(err) => map_github_error(err),
+    }
+}
+
+async fn github_analyze_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<GitHubAnalyzeApiRequest>, JsonRejection>,
+) -> Response {
+    let Json(body) = match payload {
+        Ok(p) => p,
+        Err(rejection) => {
+            let status = rejection.status();
+            let code = match status {
+                StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => "UNSUPPORTED_MEDIA_TYPE",
+                _ => "INVALID_JSON",
+            };
+            return error_response(status, code, rejection.body_text());
+        }
+    };
+
+    let owner = body.owner.trim().to_string();
+    let repo = body.repo.trim().to_string();
+    let branch = body.branch.trim().to_string();
+    let base_sha = body.base_sha.trim().to_string();
+    let target_sha = body.target_sha.trim().to_string();
+
+    if let Err(err) = github::validate_repo_segment(&owner, "owner")
+        .and_then(|()| github::validate_repo_segment(&repo, "repo"))
+        .and_then(|()| github::validate_branch_name(&branch))
+        .and_then(|()| github::validate_commit_sha(&base_sha, "base_sha"))
+        .and_then(|()| github::validate_commit_sha(&target_sha, "target_sha"))
+    {
+        return map_github_error(err);
+    }
+
+    let session = state.github.get_session(&headers).await.map(|(_, s)| s);
+    let permit = match state.concurrency_limit.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVER_SHUTTING_DOWN",
+                "Server is unable to accept analysis requests.",
+            );
+        }
+    };
+
+    let gh = state.github.clone();
+    let owner_clone = owner.clone();
+    let repo_clone = repo.clone();
+    let include_graph = body.include_graph;
+    let include_risk = body.include_risk;
+
+    let join_res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match gh.fetch_bare_snapshot(
+            &owner_clone,
+            &repo_clone,
+            &branch,
+            &base_sha,
+            &target_sha,
+            session.as_ref(),
+        ) {
+            Ok(path) => {
+                let req = AnalyzeRequest {
+                    repo_path: path,
+                    base_ref: base_sha,
+                    target_ref: target_sha,
+                    include_graph,
+                    include_risk,
+                };
+                pipeline::analyze(&req).map_err(|e| (None, Some(e)))
+            }
+            Err(ghe) => Err((Some(ghe), None)),
+        }
+    })
+    .await;
+
+    match join_res {
+        Ok(Ok(report)) => {
+            let mut resp = map_report_to_response(&report);
+            // Never expose the server's internal bare-cache filesystem path to clients.
+            resp.metadata.repo_path = format!("https://github.com/{owner}/{repo}");
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Ok(Err((Some(ghe), _))) => map_github_error(ghe),
+        Ok(Err((_, Some(ae)))) => map_analysis_error(ae),
+        _ => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "GitHub analysis task terminated unexpectedly.",
+        ),
+    }
+}
+
+fn is_github_url_input(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://github.com/") || lower.starts_with("http://github.com/")
+}
+
+async fn discover_repo_handler(
+    State(state): State<AppState>,
+    payload: Result<Json<RepoDiscoverApiRequest>, JsonRejection>,
+) -> Response {
+    let Json(body) = match payload {
+        Ok(p) => p,
+        Err(rejection) => {
+            let status = rejection.status();
+            let code = match status {
+                StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => "UNSUPPORTED_MEDIA_TYPE",
+                _ => "INVALID_JSON",
+            };
+            return error_response(status, code, rejection.body_text());
+        }
+    };
+
+    let trimmed_path = body.repo_path.trim().to_string();
+    if trimmed_path.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REPO_PATH",
+            "repo_path must not be empty",
+        );
+    }
+    if is_github_url_input(&trimmed_path) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_GITHUB_URL_ON_LOCAL_ENDPOINT",
+            "GitHub repository URLs must use POST /api/github/repo/discover, not the legacy local /api/repo/discover endpoint.",
+        );
+    }
+    if trimmed_path.chars().any(char::is_control) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REPO_PATH",
+            "repo_path must not contain control characters",
+        );
+    }
+    let path = PathBuf::from(&trimmed_path);
+    if !path.exists() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REPO_PATH",
+            format!("Repository path does not exist: {trimmed_path}"),
+        );
+    }
+    if !path.is_dir() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REPO_PATH",
+            format!("Repository path is not a directory: {trimmed_path}"),
+        );
+    }
+
+    let max_commits = body.max_commits.clamp(1, git::MAX_DISCOVERY_COMMIT_LIMIT);
+    let permit = match state.concurrency_limit.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVER_SHUTTING_DOWN",
+                "Server is unable to accept discovery requests.",
+            );
+        }
+    };
+
+    let join_res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        git::discover_repository(&path, max_commits)
+    })
+    .await;
+
+    match join_res {
+        Ok(Ok(info)) => (StatusCode::OK, Json(RepoDiscoveryDto::from(&info))).into_response(),
+        Ok(Err(err)) => {
+            let msg = format!("{err:#}");
+            if msg.to_lowercase().contains("could not open git repository") {
+                error_response(StatusCode::BAD_REQUEST, "INVALID_REPO_PATH", msg)
+            } else {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DISCOVERY_ERROR",
+                    "Failed to inspect the Git repository.",
+                )
+            }
+        }
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Repository discovery task terminated unexpectedly.",
+        ),
+    }
+}
+
 async fn analyze_handler(
     State(state): State<AppState>,
     payload: Result<Json<AnalyzeApiRequest>, JsonRejection>,
@@ -740,8 +1476,17 @@ async fn analyze_handler(
         }
     };
 
+    let raw_repo_path = body.repo_path.trim();
+    if is_github_url_input(raw_repo_path) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_GITHUB_URL_ON_LOCAL_ENDPOINT",
+            "GitHub repository URLs must use POST /api/github/analyze, not the legacy local /api/analyze endpoint.",
+        );
+    }
+
     let req = AnalyzeRequest {
-        repo_path: PathBuf::from(body.repo_path.trim()),
+        repo_path: PathBuf::from(raw_repo_path),
         base_ref: body.base_ref.trim().to_string(),
         target_ref: body.target_ref.trim().to_string(),
         include_graph: body.include_graph,

@@ -22,9 +22,13 @@ git2 = { version = "0.19", features = ["vendored-openssl"] }
 tree-sitter = "0.23"
 
 # tree-sitter-rust: The Rust grammar for tree-sitter. Provides the
-# language() function we pass to tree-sitter's Parser. Phase 1 supports
-# Rust files only; additional grammars (JS, Python, …) can be added later.
+# language() function we pass to tree-sitter's Parser.
 tree-sitter-rust = "0.23"
+
+# tree-sitter-javascript / tree-sitter-typescript: Separate grammars used by
+# `src/lang_js.rs` for JS/JSX and TS/TSX without modifying the Rust parser.
+tree-sitter-javascript = "0.23"
+tree-sitter-typescript = "0.23"
 
 # clap with the "derive" feature: lets us define CLI arguments as a
 # plain Rust struct annotated with #[derive(Parser)]. The derive feature
@@ -51,6 +55,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 # serde / serde_json: Stable JSON serialization for API request/response DTOs.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# reqwest: Async HTTP client for GitHub REST API and OAuth token exchange.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# getrandom: OS CSPRNG for OAuth CSRF state tokens and session IDs.
+getrandom = "0.2"
 
 [dev-dependencies]
 # tempfile: creates temporary directories for integration tests that need a
