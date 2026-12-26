@@ -16,7 +16,11 @@ import {
 } from "@/lib/storage";
 import type { AnalyzeApiRequest, AnalyzeApiResponse } from "@/types/api";
 import type { SelectedEvidence } from "@/types/evidence";
-import type { AnalysisHistoryEntry, RecentRepoEntry } from "@/types/workspace";
+import type {
+  AnalysisHistoryEntry,
+  GitHubHistoryMeta,
+  RecentRepoEntry,
+} from "@/types/workspace";
 
 interface WorkspaceContextValue {
   form: Required<AnalyzeApiRequest>;
@@ -32,6 +36,7 @@ interface WorkspaceContextValue {
   recordSuccess: (
     request: Required<AnalyzeApiRequest>,
     response: AnalyzeApiResponse,
+    github?: GitHubHistoryMeta,
   ) => AnalysisHistoryEntry;
   openHistoryEntry: (entry: AnalysisHistoryEntry) => boolean;
   deleteHistory: (id: string) => void;
@@ -100,7 +105,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const recordSuccess = useCallback(
-    (request: Required<AnalyzeApiRequest>, response: AnalyzeApiResponse) => {
+    (
+      request: Required<AnalyzeApiRequest>,
+      response: AnalyzeApiResponse,
+      github?: GitHubHistoryMeta,
+    ) => {
       const normalizedReq: Required<AnalyzeApiRequest> = {
         repo_path: request.repo_path.trim(),
         base_ref: request.base_ref.trim(),
@@ -112,6 +121,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const { entry, history: updatedHistory } = addHistoryEntry(
         normalizedReq,
         response,
+        github,
       );
 
       setRecentRepos(updatedRepos);

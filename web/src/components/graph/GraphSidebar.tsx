@@ -200,7 +200,7 @@ export function GraphSidebar({
                       {comp.changedCount > 0 && (
                         <>
                           <span>·</span>
-                          <span className="text-cyan-300">
+                          <span className="text-sky-700">
                             {comp.changedCount} chg
                           </span>
                         </>
@@ -217,7 +217,7 @@ export function GraphSidebar({
               <button
                 type="button"
                 onClick={() => onSelectFile(null)}
-                className="mb-1.5 w-full rounded-lg border border-cyan-accent/40 bg-cyan-accent/10 px-2.5 py-1.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-accent/20"
+                className="mb-1.5 w-full rounded-lg border border-cyan-accent/40 bg-cyan-accent/10 px-2.5 py-1.5 text-[10px] font-medium text-sky-800 hover:bg-cyan-accent/20"
               >
                 Clear file highlight ({activeFileFilter})
               </button>
@@ -242,7 +242,7 @@ export function GraphSidebar({
                   <div className="mt-0.5 font-mono text-[9.5px] text-ink-subtle">
                     {fm.nodeCount} nodes
                     {fm.changedCount > 0 ? (
-                      <span className="text-cyan-300">
+                      <span className="text-sky-700">
                         {" "}
                         · {fm.changedCount} changed
                       </span>

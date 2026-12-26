@@ -28,27 +28,33 @@ export function HistoryPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold text-ink sm:text-xl">
-            Recent Analysis History
-          </h2>
-          <p className="mt-1 text-sm text-ink-muted">
-            Persisted locally in your browser with automatic size safeguards.
-          </p>
-        </div>
+      <div className="hero-brand-card rounded-2xl p-6">
+        <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-white/90">
+              <Clock className="h-3 w-3 text-cyan-200" />
+              Analysis Archive
+            </span>
+            <h2 className="pt-1 text-xl font-bold tracking-tight text-white sm:text-2xl">
+              Recent Analysis History
+            </h2>
+            <p className="text-sm text-indigo-100/90">
+              Persisted locally in your browser with automatic size safeguards.
+            </p>
+          </div>
 
-        {history.length > 0 && (
-          <button
-            type="button"
-            disabled={isPending}
-            onClick={clearHistory}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-border-strong bg-surface-elevated/70 px-3.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:border-rose-accent/40 hover:text-rose-200 disabled:opacity-50"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Clear History
-          </button>
-        )}
+          {history.length > 0 && (
+            <button
+              type="button"
+              disabled={isPending}
+              onClick={clearHistory}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 bg-white/12 px-3.5 py-2 text-xs font-semibold text-white backdrop-blur-xs transition-colors hover:bg-red-500/80 hover:border-red-300/60 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear History
+            </button>
+          )}
+        </div>
       </div>
 
       {isPending && activeRequest && (
@@ -61,7 +67,9 @@ export function HistoryPage() {
 
       {history.length === 0 ? (
         <div className="surface-card flex flex-col items-start gap-4 rounded-2xl p-8">
-          <Clock className="h-7 w-7 text-ink-subtle" />
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 to-violet-50 text-indigo-700">
+            <Clock className="h-6 w-6" />
+          </div>
           <div className="space-y-1.5">
             <h3 className="text-base font-semibold text-ink">
               No analyses recorded yet
@@ -86,14 +94,14 @@ export function HistoryPage() {
             return (
               <div
                 key={entry.id}
-                className="surface-card flex flex-col gap-4 rounded-2xl p-5 lg:flex-row lg:items-center lg:justify-between"
+                className="surface-card card-interactive flex flex-col gap-4 rounded-2xl border-l-4 border-l-indigo-500 p-5 lg:flex-row lg:items-center lg:justify-between"
               >
                 <div className="min-w-0 space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="truncate font-mono text-sm font-medium text-ink">
+                    <span className="truncate font-mono text-sm font-semibold text-ink">
                       {entry.request.repo_path}
                     </span>
-                    <span className="rounded-md border border-border-subtle bg-canvas px-2 py-0.5 font-mono text-[11px] text-cyan-300">
+                    <span className="rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 font-mono text-[11px] font-medium text-teal-800">
                       {entry.request.base_ref} → {entry.request.target_ref}
                     </span>
                     {!entry.request.include_graph && (
@@ -124,19 +132,19 @@ export function HistoryPage() {
                     </span>
                     <span>
                       Direct:{" "}
-                      <strong className="font-mono text-cyan-300">
+                      <strong className="font-mono text-sky-700">
                         {formatNullableCount(s.directImpactCount)}
                       </strong>
                     </span>
                     <span>
                       Indirect:{" "}
-                      <strong className="font-mono text-blue-300">
+                      <strong className="font-mono text-blue-700">
                         {formatNullableCount(s.indirectImpactCount)}
                       </strong>
                     </span>
                     <span>
                       Unresolved:{" "}
-                      <strong className="font-mono text-amber-300">
+                      <strong className="font-mono text-amber-700">
                         {formatNullableCount(s.unresolvedCallCount)}
                       </strong>
                     </span>
@@ -150,7 +158,9 @@ export function HistoryPage() {
                       >
                         {s.riskLevel === null
                           ? "N/A"
-                          : `${formatRiskScore(s.riskScore)} ${s.riskLevel}`}
+                          : s.riskScore === null
+                            ? s.riskLevel
+                            : `${formatRiskScore(s.riskScore)} ${s.riskLevel}`}
                       </span>
                     </span>
                     <span>
@@ -162,7 +172,7 @@ export function HistoryPage() {
                   </div>
 
                   {entry.responseOmittedForSize && (
-                    <p className="text-[11px] text-amber-200/80">
+                    <p className="text-[11px] text-amber-800/80">
                       Summary saved only (full response omitted to stay within
                       localStorage limits). Use Re-run to load live results.
                     </p>
@@ -179,7 +189,7 @@ export function HistoryPage() {
                           navigate("/results");
                         }
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-accent/35 bg-cyan-accent/10 px-3 py-1.5 text-xs font-medium text-cyan-200 transition-colors hover:bg-cyan-accent/20 disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-accent/35 bg-cyan-accent/10 px-3 py-1.5 text-xs font-medium text-sky-800 transition-colors hover:bg-cyan-accent/20 disabled:opacity-50"
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
                       Open Results
@@ -188,7 +198,7 @@ export function HistoryPage() {
                   <button
                     type="button"
                     disabled={isPending}
-                    onClick={() => void run(entry.request)}
+                    onClick={() => void run(entry.request, entry.github)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-violet-accent/40 hover:text-ink disabled:opacity-50"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
@@ -198,7 +208,7 @@ export function HistoryPage() {
                     type="button"
                     disabled={isPending}
                     onClick={() => deleteHistory(entry.id)}
-                    className="rounded-lg border border-border-subtle p-1.5 text-ink-subtle transition-colors hover:border-rose-accent/40 hover:text-rose-300 disabled:opacity-50"
+                    className="rounded-lg border border-border-subtle p-1.5 text-ink-subtle transition-colors hover:border-rose-accent/40 hover:text-red-700 disabled:opacity-50"
                     aria-label="Delete history entry"
                   >
                     <Trash2 className="h-3.5 w-3.5" />

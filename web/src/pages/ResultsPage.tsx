@@ -22,6 +22,7 @@ import {
   formatCompleteness,
   formatNullableCount,
   formatRiskScore,
+  formatUnsupportedExtensions,
   riskLevelTone,
 } from "@/lib/format";
 import { cn, getSymbolIdentityKey } from "@/lib/utils";
@@ -45,35 +46,35 @@ const PAGE_SIZE = 50;
 function fileStatusTone(status: ChangedFileDto["status"]): string {
   switch (status) {
     case "Added":
-      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-300";
+      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-700";
     case "Modified":
-      return "border-violet-accent/35 bg-violet-accent/10 text-violet-200";
+      return "border-violet-accent/35 bg-violet-accent/10 text-indigo-800";
     case "Deleted":
-      return "border-rose-accent/35 bg-rose-accent/10 text-rose-200";
+      return "border-rose-accent/35 bg-rose-accent/10 text-red-800";
     case "Renamed":
-      return "border-cyan-accent/35 bg-cyan-accent/10 text-cyan-200";
+      return "border-cyan-accent/35 bg-cyan-accent/10 text-sky-800";
   }
 }
 
 function changeKindTone(kind: ChangedFunctionDto["change_kind"]): string {
   switch (kind) {
     case "Added":
-      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-300";
+      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-700";
     case "Modified":
-      return "border-violet-accent/35 bg-violet-accent/10 text-violet-200";
+      return "border-violet-accent/35 bg-violet-accent/10 text-indigo-800";
     case "Deleted":
-      return "border-rose-accent/35 bg-rose-accent/10 text-rose-200";
+      return "border-rose-accent/35 bg-rose-accent/10 text-red-800";
   }
 }
 
 function matchTone(status: string): string {
   switch (status) {
     case "Confirmed":
-      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-300";
+      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-700";
     case "Probable":
-      return "border-cyan-accent/35 bg-cyan-accent/10 text-cyan-200";
+      return "border-cyan-accent/35 bg-cyan-accent/10 text-sky-800";
     case "Ambiguous":
-      return "border-amber-accent/35 bg-amber-accent/10 text-amber-200";
+      return "border-amber-accent/35 bg-amber-accent/10 text-amber-800";
     default:
       return "border-slate-accent/35 bg-slate-accent/15 text-ink-muted";
   }
@@ -292,7 +293,7 @@ export function ResultsPage() {
         count: formatNullableCount(
           graph_stats ? activeResult.directly_impacted.length : null,
         ),
-        tone: "text-cyan-300",
+        tone: "text-sky-700",
       },
       {
         id: "indirect",
@@ -300,7 +301,7 @@ export function ResultsPage() {
         count: formatNullableCount(
           graph_stats ? activeResult.indirectly_impacted.length : null,
         ),
-        tone: "text-blue-300",
+        tone: "text-blue-700",
       },
       {
         id: "unresolved",
@@ -308,7 +309,7 @@ export function ResultsPage() {
         count: formatNullableCount(
           graph_stats ? graph_stats.unresolved_call_count : null,
         ),
-        tone: unresolvedCount > 0 ? "text-amber-300" : undefined,
+        tone: unresolvedCount > 0 ? "text-amber-700" : undefined,
       },
       {
         id: "skipped",
@@ -344,7 +345,7 @@ export function ResultsPage() {
             No {relationship} impacted functions matched this view.
           </p>
           {unresolvedCount > 0 && (
-            <p className="text-xs text-amber-200/90">
+            <p className="text-xs text-amber-800/90">
               Reminder: {unresolvedCount.toLocaleString()} unresolved call(s)
               were not traversed. Zero resolved {relationship} impacts does not
               prove no callers are affected.
@@ -394,8 +395,8 @@ export function ResultsPage() {
                         className={cn(
                           "rounded border px-1.5 py-0.5 font-mono text-[11px]",
                           relationship === "direct"
-                            ? "border-cyan-accent/35 bg-cyan-accent/10 text-cyan-200"
-                            : "border-blue-accent/35 bg-blue-accent/10 text-blue-200",
+                            ? "border-cyan-accent/35 bg-cyan-accent/10 text-sky-800"
+                            : "border-blue-accent/35 bg-blue-accent/10 text-blue-800",
                         )}
                       >
                         {imp.hop_distance}
@@ -409,7 +410,7 @@ export function ResultsPage() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <span className="inline-flex items-center gap-1 text-cyan-300">
+                      <span className="inline-flex items-center gap-1 text-sky-700">
                         Inspect
                         <ChevronRight className="h-3.5 w-3.5" />
                       </span>
@@ -433,27 +434,27 @@ export function ResultsPage() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <section className="surface-card rounded-2xl p-6">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+      <section className="hero-brand-card rounded-2xl p-6">
+        <div className="relative z-10 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="min-w-0 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-md border border-violet-accent/35 bg-violet-accent/10 px-2 py-0.5 text-[11px] font-medium text-violet-200">
+              <span className="rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-white">
                 API v{metadata.version}
               </span>
-              <span className="font-mono text-xs text-cyan-300">
+              <span className="rounded-full border border-cyan-300/35 bg-cyan-400/15 px-2.5 py-0.5 font-mono text-[11px] font-medium text-cyan-100">
                 {metadata.base_ref} → {metadata.target_ref}
               </span>
               {metadata.snapshot_ref && (
-                <span className="font-mono text-[11px] text-ink-subtle">
+                <span className="font-mono text-[11px] text-indigo-100/80">
                   snapshot: {metadata.snapshot_ref}
                 </span>
               )}
             </div>
-            <h2 className="truncate font-mono text-base font-semibold text-ink sm:text-lg">
+            <h2 className="truncate font-mono text-base font-bold text-white sm:text-xl">
               {metadata.repo_path}
             </h2>
             {graph_stats && (
-              <p className="font-mono text-[11px] text-ink-muted">
+              <p className="font-mono text-[11px] text-indigo-100/85">
                 {graph_stats.crate_root_count} crate root(s) ·{" "}
                 {graph_stats.node_count} node(s) · {graph_stats.edge_count}{" "}
                 resolved edge(s)
@@ -464,21 +465,21 @@ export function ResultsPage() {
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to="/risk"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-accent/35 bg-amber-accent/10 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-accent/20"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-xs font-semibold text-indigo-900 shadow-sm transition-transform hover:-translate-y-0.5"
             >
-              <ShieldAlert className="h-3.5 w-3.5" />
+              <ShieldAlert className="h-3.5 w-3.5 text-orange-600" />
               Risk Report
             </Link>
             <Link
               to="/evidence"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-accent/35 bg-emerald-accent/10 px-3.5 py-2 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-accent/20"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 bg-white/12 px-3.5 py-2 text-xs font-semibold text-white backdrop-blur-xs transition-colors hover:bg-white/20"
             >
               <FileCode2 className="h-3.5 w-3.5" />
               Evidence Explorer
             </Link>
             <Link
               to="/workspace"
-              className="rounded-xl border border-border-strong bg-surface-elevated/70 px-3.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
+              className="rounded-xl border border-white/25 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white/90 transition-colors hover:bg-white/20"
             >
               New Comparison
             </Link>
@@ -491,34 +492,42 @@ export function ResultsPage() {
 
       {/* KPI strip */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="surface-card rounded-2xl p-5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
+        <div className="surface-card card-interactive rounded-2xl border-l-4 border-l-indigo-500 p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-indigo-800/80">
             Changed Files / Functions
           </div>
           <div className="mt-2 font-mono text-2xl font-bold text-ink">
-            {activeResult.changed_files.length}{" "}
+            {activeResult.analysis_coverage
+              ? activeResult.analysis_coverage.total_changed_files
+              : activeResult.changed_files.length}{" "}
             <span className="text-sm font-normal text-ink-muted">
               / {metadata.total_changed_functions} fn
             </span>
           </div>
           <div className="mt-1 text-xs text-ink-subtle">
-            {metadata.any_changed_files
-              ? `${metadata.files_with_function_hits} file(s) with function hits`
-              : "No changed files between refs"}
+            {activeResult.analysis_coverage?.analysis_status ===
+            "NoSupportedFiles"
+              ? `0 analyzed · ${activeResult.analysis_coverage.unsupported_file_count} unsupported (${formatUnsupportedExtensions(activeResult.analysis_coverage)})`
+              : activeResult.analysis_coverage &&
+                  activeResult.analysis_coverage.unsupported_file_count > 0
+                ? `${activeResult.analysis_coverage.analyzed_file_count} analyzed · ${activeResult.analysis_coverage.unsupported_file_count} unsupported`
+                : metadata.any_changed_files
+                  ? `${metadata.files_with_function_hits} file(s) with function hits`
+                  : "No changed files between refs"}
           </div>
         </div>
 
-        <div className="surface-card rounded-2xl p-5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
+        <div className="surface-card card-interactive rounded-2xl border-l-4 border-l-teal-500 p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-teal-800/80">
             Resolved Impacts
           </div>
-          <div className="mt-2 font-mono text-2xl font-bold text-cyan-300">
+          <div className="mt-2 font-mono text-2xl font-bold text-teal-700">
             {formatNullableCount(
               graph_stats ? activeResult.directly_impacted.length : null,
             )}{" "}
             <span className="text-sm font-normal text-ink-muted">direct</span>
           </div>
-          <div className="mt-1 font-mono text-xs text-blue-300">
+          <div className="mt-1 font-mono text-xs text-cyan-800">
             {formatNullableCount(
               graph_stats ? activeResult.indirectly_impacted.length : null,
             )}{" "}
@@ -526,11 +535,11 @@ export function ResultsPage() {
           </div>
         </div>
 
-        <div className="surface-card rounded-2xl p-5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
+        <div className="surface-card card-interactive rounded-2xl border-l-4 border-l-amber-500 p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-800/80">
             Unresolved / Skipped
           </div>
-          <div className="mt-2 font-mono text-2xl font-bold text-amber-300">
+          <div className="mt-2 font-mono text-2xl font-bold text-amber-700">
             {formatNullableCount(
               graph_stats ? graph_stats.unresolved_call_count : null,
             )}{" "}
@@ -548,15 +557,17 @@ export function ResultsPage() {
           </div>
         </div>
 
-        <div className="surface-card rounded-2xl p-5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
+        <div className="surface-card card-interactive rounded-2xl border-l-4 border-l-violet-500 p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-violet-800/80">
             Risk Assessment
           </div>
           {risk_assessment ? (
             <>
               <div className="mt-2 flex items-center gap-2">
                 <span className="font-mono text-2xl font-bold text-ink">
-                  {formatRiskScore(risk_assessment.score)}
+                  {risk_assessment.score === null
+                    ? "N/A"
+                    : formatRiskScore(risk_assessment.score)}
                 </span>
                 <span
                   className={cn(
@@ -572,6 +583,12 @@ export function ResultsPage() {
                 <span className="font-mono text-ink-secondary">
                   {formatCompleteness(risk_assessment.data_completeness_pct)}
                 </span>
+                {activeResult.analysis_coverage?.analysis_status ===
+                  "NoSupportedFiles" && (
+                  <span className="block pt-0.5 text-[11px] text-red-700">
+                    No supported source code available for analysis
+                  </span>
+                )}
               </div>
             </>
           ) : (
@@ -591,17 +608,17 @@ export function ResultsPage() {
       {unresolvedCount > 0 && (
         <section
           role="alert"
-          className="rounded-2xl border border-amber-accent/45 bg-amber-accent/10 p-5 text-amber-100"
+          className="rounded-2xl border border-amber-accent/45 bg-amber-accent/10 p-5 text-amber-900"
         >
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
             <div className="flex items-start gap-3">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-accent" />
               <div className="space-y-1 text-xs leading-relaxed">
-                <h3 className="text-sm font-semibold text-amber-100">
+                <h3 className="text-sm font-semibold text-amber-900">
                   {unresolvedCount.toLocaleString()} unresolved call(s) were not
                   traversed
                 </h3>
-                <p className="text-amber-100/90">
+                <p className="text-amber-900/90">
                   {zeroResolvedImpacts ? (
                     <>
                       <strong>
@@ -620,7 +637,7 @@ export function ResultsPage() {
                     </>
                   )}
                 </p>
-                <p className="text-amber-100/80">
+                <p className="text-amber-900/80">
                   The risk score is a review-priority heuristic, not a guarantee
                   of safety or absence of runtime bugs.
                 </p>
@@ -629,7 +646,7 @@ export function ResultsPage() {
             <button
               type="button"
               onClick={() => switchTab("unresolved")}
-              className="shrink-0 rounded-xl border border-amber-accent/45 bg-black/25 px-3.5 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-black/40"
+              className="shrink-0 rounded-xl border border-amber-300 bg-white/85 px-3.5 py-2 text-xs font-semibold text-amber-900 shadow-xs transition-colors hover:bg-white"
             >
               Inspect Unresolved Calls
             </button>
@@ -655,17 +672,19 @@ export function ResultsPage() {
                 aria-selected={active}
                 onClick={() => switchTab(tab.id)}
                 className={cn(
-                  "inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors",
+                  "inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all",
                   active
-                    ? "border-violet-accent/50 bg-violet-accent/15 text-ink"
-                    : "border-border-subtle bg-canvas/55 text-ink-muted hover:border-border-strong hover:text-ink",
+                    ? "border-indigo-600 bg-gradient-to-r from-indigo-700 to-violet-600 text-white shadow-xs"
+                    : "border-border-subtle bg-white text-ink-muted hover:border-indigo-200 hover:text-indigo-900",
                 )}
               >
                 <span>{tab.label}</span>
                 <span
                   className={cn(
-                    "rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px]",
-                    active ? "text-ink" : tab.tone ?? "text-ink-subtle",
+                    "rounded px-1.5 py-0.5 font-mono text-[10px]",
+                    active
+                      ? "bg-white/20 text-white"
+                      : cn("bg-canvas", tab.tone ?? "text-ink-subtle"),
                   )}
                 >
                   {tab.count}
@@ -790,9 +809,40 @@ export function ResultsPage() {
                 Changed Analyzed Files ({filteredFiles.length})
               </h3>
               {filteredFiles.length === 0 ? (
-                <p className="text-xs text-ink-muted">
-                  No analyzed source files match your filter.
-                </p>
+                activeResult.analysis_coverage?.analysis_status ===
+                "NoSupportedFiles" ? (
+                  <div className="space-y-2 rounded-xl border border-red-200 bg-red-50/70 p-4 text-xs text-red-900">
+                    <p className="font-semibold">
+                      0 analyzed source files —{" "}
+                      {activeResult.analysis_coverage.total_changed_files}{" "}
+                      changed file(s) are unsupported (
+                      {formatUnsupportedExtensions(
+                        activeResult.analysis_coverage,
+                      )}
+                      ).
+                    </p>
+                    <p className="text-red-800/90">
+                      No supported source code was available for analysis. Risk
+                      remains UNKNOWN and completeness remains 0%.
+                    </p>
+                    {activeResult.analysis_coverage.unsupported_files.length >
+                      0 && (
+                      <ul className="space-y-1 pt-1 font-mono text-[11px]">
+                        {activeResult.analysis_coverage.unsupported_files.map(
+                          (u) => (
+                            <li key={`${u.status}:${u.old_path}:${u.new_path}`}>
+                              [{u.status}] {u.new_path || u.old_path}
+                            </li>
+                          ),
+                        )}
+                      </ul>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-ink-muted">
+                    No analyzed source files match your filter.
+                  </p>
+                )
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-border-subtle">
                   <table className="w-full min-w-[600px] text-left text-xs">
@@ -825,7 +875,7 @@ export function ResultsPage() {
                               ? `${f.old_path} → ${f.new_path}`
                               : f.new_path || f.old_path}
                             {f.warnings.length > 0 && (
-                              <div className="mt-1 space-y-0.5 text-[11px] text-amber-200">
+                              <div className="mt-1 space-y-0.5 text-[11px] text-amber-800">
                                 {f.warnings.map((w) => (
                                   <div key={w}>⚠ {w}</div>
                                 ))}
@@ -962,7 +1012,7 @@ export function ResultsPage() {
                             />
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <span className="inline-flex items-center gap-1 text-cyan-300">
+                            <span className="inline-flex items-center gap-1 text-sky-700">
                               Inspect
                               <ChevronRight className="h-3.5 w-3.5" />
                             </span>
@@ -1027,7 +1077,7 @@ export function ResultsPage() {
                             className="cursor-pointer bg-surface/50 transition-colors hover:bg-surface-elevated/80"
                           >
                             <td className="px-4 py-3">
-                              <span className="rounded border border-amber-accent/35 bg-amber-accent/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                              <span className="rounded border border-amber-accent/35 bg-amber-accent/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800">
                                 {u.reason}
                               </span>
                             </td>
@@ -1037,14 +1087,14 @@ export function ResultsPage() {
                             <td className="max-w-[220px] truncate px-4 py-3 font-mono text-ink">
                               {u.caller.display}
                             </td>
-                            <td className="max-w-[180px] truncate px-4 py-3 font-mono text-amber-200">
+                            <td className="max-w-[180px] truncate px-4 py-3 font-mono text-amber-800">
                               {target}
                             </td>
                             <td className="px-4 py-3">
                               <CallSiteCoord callSite={u.call_site} />
                             </td>
                             <td className="px-4 py-3 text-right">
-                              <span className="inline-flex items-center gap-1 text-amber-300">
+                              <span className="inline-flex items-center gap-1 text-amber-700">
                                 Inspect
                                 <ChevronRight className="h-3.5 w-3.5" />
                               </span>
@@ -1110,7 +1160,7 @@ export function ResultsPage() {
                             <EvidenceCoord file={s.file} />
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <span className="inline-flex items-center gap-1 text-cyan-300">
+                            <span className="inline-flex items-center gap-1 text-sky-700">
                               Inspect
                               <ChevronRight className="h-3.5 w-3.5" />
                             </span>
@@ -1164,11 +1214,11 @@ export function ResultsPage() {
                       <td className="px-4 py-3">
                         <EvidenceCoord file={d.declaring_file} />
                       </td>
-                      <td className="px-4 py-3 font-mono text-amber-200">
+                      <td className="px-4 py-3 font-mono text-amber-800">
                         {d.status}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <span className="inline-flex items-center gap-1 text-cyan-300">
+                        <span className="inline-flex items-center gap-1 text-sky-700">
                           Inspect
                           <ChevronRight className="h-3.5 w-3.5" />
                         </span>
@@ -1206,9 +1256,9 @@ export function ResultsPage() {
                     className={cn(
                       "rounded border px-1.5 py-0.5 text-[10px] font-medium",
                       f.status === "Available"
-                        ? "border-emerald-accent/30 bg-emerald-accent/10 text-emerald-300"
+                        ? "border-emerald-accent/30 bg-emerald-accent/10 text-emerald-700"
                         : f.status === "Partial"
-                          ? "border-amber-accent/30 bg-amber-accent/10 text-amber-200"
+                          ? "border-amber-accent/30 bg-amber-accent/10 text-amber-800"
                           : "border-slate-accent/35 bg-slate-accent/15 text-ink-muted",
                     )}
                   >

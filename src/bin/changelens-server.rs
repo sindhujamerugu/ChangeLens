@@ -30,6 +30,33 @@ async fn main() {
     };
 
     let state = AppState::new(max_concurrency);
+
+    // Fail closed for non-loopback deployment without CHANGELENS_ADMIN_TOKEN.
+    if !addr.ip().is_loopback() && !state.automation.auth_required() {
+        eprintln!(
+            "Security error: refusing to bind non-loopback address {addr} without CHANGELENS_ADMIN_TOKEN set."
+        );
+        std::process::exit(1);
+    }
+    if addr.ip().is_loopback() && !state.automation.auth_required() {
+        eprintln!(
+            "Notice: running in single-user local mode on {addr} (set CHANGELENS_ADMIN_TOKEN to enforce auth on /api/automation/*)."
+        );
+    }
+
+    // Recover persisted pending / interrupted running jobs before accepting traffic.
+    let recovery = state
+        .automation
+        .recover_jobs_on_startup(state.github.clone())
+        .await;
+    if recovery.requeued_pending > 0 || recovery.recovered_running > 0 || recovery.marked_failed > 0
+    {
+        println!(
+            "Automation recovery sweep: {} pending requeued, {} running recovered, {} marked failed",
+            recovery.requeued_pending, recovery.recovered_running, recovery.marked_failed
+        );
+    }
+
     let app = build_router(state);
 
     let listener = match TcpListener::bind(addr).await {

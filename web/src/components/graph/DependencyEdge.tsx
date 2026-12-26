@@ -89,7 +89,7 @@ export function DependencyEdge({
           opacity: hovered ? 1 : baseOpacity,
           strokeWidth: hovered ? Math.max(2.6, baseWidth + 0.8) : baseWidth,
           filter: hovered
-            ? "drop-shadow(0 0 6px rgba(56, 189, 248, 0.45))"
+            ? "drop-shadow(0 0 5px rgba(124, 58, 237, 0.38))"
             : style?.filter,
         }}
       />

@@ -62,32 +62,39 @@ function CommitCard({
   return (
     <div
       className={cn(
-        "rounded-xl border p-3.5",
+        "rounded-xl border p-4 shadow-xs transition-all duration-150 hover:-translate-y-0.5 hover:shadow-sm",
         accent === "cyan"
-          ? "border-cyan-accent/35 bg-cyan-accent/8"
-          : "border-violet-accent/35 bg-violet-accent/8",
+          ? "border-cyan-200 bg-gradient-to-br from-cyan-50/90 to-white"
+          : "border-indigo-200 bg-gradient-to-br from-indigo-50/90 to-white",
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span
           className={cn(
-            "text-[10px] font-semibold uppercase tracking-wider",
-            accent === "cyan" ? "text-cyan-300" : "text-violet-300",
+            "text-[10px] font-bold uppercase tracking-wider",
+            accent === "cyan" ? "text-teal-700" : "text-indigo-700",
           )}
         >
           {role}
         </span>
-        <span className="rounded bg-canvas/80 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ink">
+        <span
+          className={cn(
+            "rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-semibold",
+            accent === "cyan"
+              ? "border-cyan-200 bg-white text-cyan-900"
+              : "border-indigo-200 bg-white text-indigo-900",
+          )}
+        >
           {commit.short_hash}
         </span>
       </div>
       <p
-        className="mt-1.5 truncate text-xs font-semibold text-ink"
+        className="mt-2 truncate text-xs font-semibold text-ink"
         title={commit.summary}
       >
         {commit.summary}
       </p>
-      <p className="mt-1 text-[10.5px] text-ink-muted">
+      <p className="mt-1 text-[11px] text-ink-muted">
         {commit.author}
         {commit.timestamp ? ` · ${formatIsoTime(commit.timestamp)}` : ""}
       </p>
@@ -245,7 +252,7 @@ export function WorkspacePage() {
   };
 
   const handleAnalyze = async () => {
-    if (!discovery || !discovery.latest_commit) return;
+    if (analyzing || !discovery || !discovery.latest_commit) return;
     const baseSha = discovery.is_merge_commit
       ? selectedParentSha
       : discovery.auto_comparison?.base_commit.hash ?? "";
@@ -255,16 +262,20 @@ export function WorkspacePage() {
     const controller = new AbortController();
     analyzeAbortRef.current = controller;
 
+    const githubMeta = {
+      owner: discovery.repository.owner,
+      repo: discovery.repository.name,
+      branch: discovery.selected_branch,
+      base_sha: baseSha,
+      target_sha: discovery.latest_commit.hash,
+    };
+
     setAnalyzing(true);
     setAnalyzeError(null);
     try {
       const result = await analyzeGitHubRepo(
         {
-          owner: discovery.repository.owner,
-          repo: discovery.repository.name,
-          branch: discovery.selected_branch,
-          base_sha: baseSha,
-          target_sha: discovery.latest_commit.hash,
+          ...githubMeta,
           include_graph: includeGraph,
           include_risk: includeGraph ? includeRisk : false,
         },
@@ -280,6 +291,7 @@ export function WorkspacePage() {
           include_risk: includeGraph ? includeRisk : false,
         },
         result,
+        githubMeta,
       );
       navigate("/results");
     } catch (err) {
@@ -303,6 +315,8 @@ export function WorkspacePage() {
     }
   };
 
+  const [showOAuthHelp, setShowOAuthHelp] = useState(false);
+
   const canAnalyze = Boolean(
     discovery &&
       !discovery.is_empty &&
@@ -317,107 +331,276 @@ export function WorkspacePage() {
   );
 
   return (
-    <div className="space-y-6">
-      {/* 1. GitHub Connection Card */}
-      <section className="surface-card rounded-2xl p-5 sm:p-6">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-1">
-            <h2 className="text-lg font-semibold text-ink sm:text-xl">
-              GitHub Repository Analysis
-            </h2>
-            <p className="text-sm text-ink-muted">
-              Select a GitHub repository — ChangeLens automatically detects the
-              selected branch’s latest commit and immediate parent without manual
-              refs or local paths.
-            </p>
-          </div>
+    <div className="mx-auto max-w-4xl space-y-6">
+      {/* Polished 3-step workflow bar */}
+      <div className="surface-card cl-stagger-1 flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5 text-xs">
+        <div className="flex items-center gap-2.5 font-semibold text-indigo-900">
+          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-indigo-700 to-violet-600 font-mono text-[10.5px] font-bold text-white shadow-xs">
+            1
+          </span>
+          <span>Select repository</span>
+        </div>
+        <span className="hidden h-px flex-1 bg-gradient-to-r from-violet-300 to-indigo-100 sm:block" />
+        <div
+          className={cn(
+            "flex items-center gap-2.5 font-semibold transition-colors",
+            discovery ? "text-indigo-900" : "text-ink-subtle",
+          )}
+        >
+          <span
+            className={cn(
+              "flex h-6 w-6 items-center justify-center rounded-full font-mono text-[10.5px] font-bold transition-all",
+              discovery
+                ? "bg-gradient-to-br from-teal-600 to-cyan-600 text-white shadow-xs"
+                : "border border-border-strong bg-white text-ink-subtle",
+            )}
+          >
+            2
+          </span>
+          <span>Review commit pair</span>
+        </div>
+        <span className="hidden h-px flex-1 bg-gradient-to-r from-indigo-100 to-transparent sm:block" />
+        <div className="flex items-center gap-2.5 font-semibold text-ink-subtle">
+          <span className="flex h-6 w-6 items-center justify-center rounded-full border border-border-strong bg-white font-mono text-[10.5px] font-bold text-ink-subtle">
+            3
+          </span>
+          <span>Inspect risk &amp; impact</span>
+        </div>
+      </div>
 
-          <div className="shrink-0">
-            {statusLoading ? (
-              <span className="rounded-xl border border-border-subtle bg-canvas/70 px-3.5 py-2 text-xs text-ink-muted">
-                Checking GitHub…
+      {/* Unified Primary Repository Card */}
+      <section className="surface-card cl-stagger-2 overflow-hidden rounded-2xl">
+        <div className="hero-brand-card px-6 py-5 sm:px-7">
+          <div className="relative z-10 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+            <div className="space-y-1">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-white/90">
+                <Globe className="h-3 w-3 text-cyan-200" />
+                GitHub Snapshot Analysis
               </span>
-            ) : ghStatus?.connected && ghStatus.user ? (
-              <div className="flex items-center gap-2.5 rounded-xl border border-emerald-accent/35 bg-emerald-accent/10 px-3 py-1.5">
-                {ghStatus.user.avatar_url && (
-                  <img
-                    src={ghStatus.user.avatar_url}
-                    alt={ghStatus.user.login}
-                    className="h-6 w-6 rounded-full"
-                  />
-                )}
-                <span className="font-mono text-xs font-medium text-emerald-200">
-                  @{ghStatus.user.login}
+              <h2 className="pt-1 text-xl font-bold tracking-tight text-white sm:text-2xl">
+                Analyze a GitHub Repository
+              </h2>
+              <p className="max-w-xl text-sm text-indigo-100/90">
+                Paste any public repository URL or connect GitHub to inspect
+                the latest commit pair automatically.
+              </p>
+            </div>
+
+            <div className="shrink-0">
+              {statusLoading ? (
+                <span className="inline-flex rounded-lg border border-white/20 bg-white/10 px-3 py-1.5 text-xs text-white/85">
+                  Checking GitHub…
                 </span>
+              ) : ghStatus?.connected && ghStatus.user ? (
+                <div className="flex items-center gap-2 rounded-xl border border-emerald-300/40 bg-emerald-500/20 px-3 py-1.5 backdrop-blur-xs">
+                  {ghStatus.user.avatar_url && (
+                    <img
+                      src={ghStatus.user.avatar_url}
+                      alt={ghStatus.user.login}
+                      className="h-5 w-5 rounded-full ring-1 ring-white/40"
+                    />
+                  )}
+                  <span className="font-mono text-xs font-semibold text-white">
+                    @{ghStatus.user.login}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-white/25"
+                  >
+                    <LogOut className="h-3 w-3" />
+                    Disconnect
+                  </button>
+                </div>
+              ) : ghStatus?.oauth_configured ? (
+                <a
+                  href="/api/github/auth/start"
+                  className="inline-flex items-center gap-2 rounded-xl bg-white px-3.5 py-2 text-xs font-semibold text-indigo-900 shadow-sm transition-transform hover:-translate-y-0.5"
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  Connect GitHub
+                </a>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => void handleLogout()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-canvas/70 px-2 py-1 text-[11px] text-ink-secondary hover:text-ink"
+                  onClick={() => setShowOAuthHelp((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/12 px-2.5 py-1.5 text-xs font-medium text-white/95 backdrop-blur-xs transition-colors hover:bg-white/20"
                 >
-                  <LogOut className="h-3 w-3" />
-                  Disconnect
+                  <Lock className="h-3 w-3 text-cyan-200" />
+                  OAuth not configured (public URLs active)
                 </button>
-              </div>
-            ) : ghStatus?.oauth_configured ? (
-              <a
-                href="/api/github/auth/start"
-                className="cta-gradient inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white"
-              >
-                <Globe className="h-4 w-4" />
-                Connect GitHub
-              </a>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-xl border border-amber-accent/35 bg-amber-accent/10 px-3 py-2 text-xs text-amber-200">
-                <Lock className="h-3.5 w-3.5" />
-                OAuth not configured (public URLs active)
-              </span>
-            )}
+              )}
+            </div>
           </div>
         </div>
 
-        {oauthBannerError && (
-          <div className="mt-4 flex items-center gap-2 rounded-xl border border-rose-accent/40 bg-rose-accent/10 px-3.5 py-2.5 text-xs text-rose-100">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-accent" />
-            <span>{oauthBannerError}</span>
-          </div>
-        )}
+        <div className="p-6 sm:p-7">
+          {oauthBannerError && (
+            <div className="mb-4 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+              <span>{oauthBannerError}</span>
+            </div>
+          )}
 
-        {ghStatus && !ghStatus.oauth_configured && (
-          <div className="mt-4 flex items-start gap-2 rounded-xl border border-border-subtle bg-canvas/55 px-3.5 py-2.5 text-[11px] text-ink-muted">
-            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-accent" />
-            <span>
-              {ghStatus.oauth_config_error ? (
-                ghStatus.oauth_config_error
-              ) : (
-                <>
-                  To connect private repositories via GitHub OAuth, set{" "}
-                  <code className="font-mono text-ink-secondary">
-                    GITHUB_CLIENT_ID
-                  </code>
-                  ,{" "}
-                  <code className="font-mono text-ink-secondary">
-                    GITHUB_CLIENT_SECRET
-                  </code>
-                  , and{" "}
-                  <code className="font-mono text-ink-secondary">
-                    GITHUB_OAUTH_REDIRECT_URI
-                  </code>{" "}
-                  (ending in{" "}
-                  <code className="font-mono text-ink-secondary">
-                    /api/github/callback
-                  </code>
-                  ) on the backend server. Public GitHub URLs work immediately
-                  below.
-                </>
-              )}
-            </span>
+          {showOAuthHelp && ghStatus && !ghStatus.oauth_configured && (
+            <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-3 text-xs leading-relaxed text-indigo-950">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600" />
+              <span>
+                {ghStatus.oauth_config_error ? (
+                  ghStatus.oauth_config_error
+                ) : (
+                  <>
+                    Optional private-repo access: configure{" "}
+                    <code className="rounded bg-white px-1 py-0.5 font-mono text-[11px] text-indigo-900 ring-1 ring-indigo-200">
+                      GITHUB_CLIENT_ID
+                    </code>
+                    ,{" "}
+                    <code className="rounded bg-white px-1 py-0.5 font-mono text-[11px] text-indigo-900 ring-1 ring-indigo-200">
+                      GITHUB_CLIENT_SECRET
+                    </code>
+                    , and{" "}
+                    <code className="rounded bg-white px-1 py-0.5 font-mono text-[11px] text-indigo-900 ring-1 ring-indigo-200">
+                      GITHUB_OAUTH_REDIRECT_URI
+                    </code>{" "}
+                    (ending in{" "}
+                    <code className="font-mono text-[11px] text-indigo-900">
+                      /api/github/callback
+                    </code>
+                    ) on the backend server.
+                  </>
+                )}
+              </span>
+            </div>
+          )}
+
+          {/* Primary URL Input Form */}
+          <div className="space-y-3">
+            <label
+              htmlFor="github-repo-url"
+              className="block text-xs font-semibold uppercase tracking-wider text-indigo-900/80"
+            >
+              Public GitHub repository URL
+            </label>
+            <form
+              onSubmit={handleUrlSubmit}
+              className="flex flex-col gap-2.5 sm:flex-row"
+            >
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-indigo-400" />
+                <input
+                  id="github-repo-url"
+                  type="url"
+                  value={repoUrl}
+                  disabled={discovering || analyzing}
+                  onChange={(e) => {
+                    setRepoUrl(e.target.value);
+                    setDiscoverError(null);
+                  }}
+                  placeholder="https://github.com/owner/repository"
+                  className="w-full rounded-xl border border-border-strong bg-white py-2.5 pl-10 pr-3.5 font-mono text-sm text-ink shadow-xs placeholder:text-ink-subtle focus:border-violet-600 focus:outline-none focus:ring-4 focus:ring-violet-500/12"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={discovering || analyzing}
+                className="cta-gradient inline-flex shrink-0 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold disabled:opacity-55"
+              >
+                <Search className="h-4 w-4" />
+                {discovering ? "Loading…" : "Load Repository"}
+              </button>
+            </form>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+              <span className="font-medium text-ink-subtle">Quick try:</span>
+              <button
+                type="button"
+                disabled={discovering || analyzing}
+                onClick={() =>
+                  void handleDiscover({
+                    repo_url: "https://github.com/sindhujamerugu/ChangeLens",
+                  })
+                }
+                className="rounded-lg border border-indigo-200 bg-indigo-50/80 px-2.5 py-1 font-mono text-[11px] font-medium text-indigo-800 transition-all hover:-translate-y-0.5 hover:border-indigo-300 hover:bg-indigo-100/80"
+              >
+                Load sindhujamerugu/ChangeLens
+              </button>
+              {recentGitHubUrls.slice(0, 4).map((r) => (
+                <button
+                  key={r.path}
+                  type="button"
+                  disabled={discovering || analyzing}
+                  onClick={() => void handleDiscover({ repo_url: r.path })}
+                  className="rounded-lg border border-teal-200/80 bg-teal-50/60 px-2.5 py-1 font-mono text-[11px] font-medium text-teal-800 transition-all hover:-translate-y-0.5 hover:border-teal-300 hover:bg-teal-100/70"
+                >
+                  {r.path.replace("https://github.com/", "")}
+                </button>
+              ))}
+            </div>
           </div>
-        )}
+
+          {discoverError && (
+            <div className="mt-4">
+              <ErrorPanel
+                error={discoverError}
+                onDismiss={() => setDiscoverError(null)}
+                onRetry={() =>
+                  repoUrl.trim()
+                    ? void handleDiscover({ repo_url: repoUrl.trim() })
+                    : undefined
+                }
+              />
+            </div>
+          )}
+        </div>
       </section>
+
+      {/* Capability cards when idle */}
+      {!discovery && !ghStatus?.connected && (
+        <div className="cl-stagger-3 grid gap-4 sm:grid-cols-3">
+          <div className="surface-card card-interactive rounded-2xl p-5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-teal-200 bg-gradient-to-br from-teal-50 to-cyan-50 text-teal-700">
+              <GitBranch className="h-4 w-4" />
+            </div>
+            <div className="mt-3 text-sm font-semibold text-ink">
+              Multi-language static analysis
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+              Parses Rust, JavaScript, JSX, TypeScript, and TSX directly from
+              committed Git objects.
+            </p>
+          </div>
+          <div className="surface-card card-interactive rounded-2xl p-5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50 to-violet-50 text-indigo-700">
+              <GitGraph className="h-4 w-4" />
+            </div>
+            <div className="mt-3 text-sm font-semibold text-ink">
+              Verified impact graph
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+              Traces direct and indirect callers with exact line/column
+              evidence — never guessing unresolved calls.
+            </p>
+          </div>
+          <div className="surface-card card-interactive rounded-2xl p-5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-200 bg-gradient-to-br from-emerald-50 to-teal-50 text-emerald-700">
+              <ShieldAlert className="h-4 w-4" />
+            </div>
+            <div className="mt-3 text-sm font-semibold text-ink">
+              Risk &amp; confidence separated
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+              Reports heuristic risk alongside independent analysis confidence,
+              coverage, and unsupported files.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* 2. Connected Repository Picker (when signed in) */}
       {ghStatus?.connected && (
-        <section className="surface-card space-y-3 rounded-2xl p-5 sm:p-6">
+        <section className="surface-card space-y-3 rounded-xl p-5 sm:p-6">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <h3 className="text-sm font-semibold text-ink">
               Your GitHub Repositories
@@ -432,7 +615,7 @@ export function WorkspacePage() {
                   setRepoPage(1);
                 }}
                 placeholder="Search repositories…"
-                className="w-full rounded-xl border border-border-subtle bg-canvas/85 py-1.5 pl-9 pr-3 text-xs text-ink placeholder:text-ink-subtle focus:border-cyan-accent/55 focus:outline-none"
+                className="w-full rounded-lg border border-border-subtle bg-white py-1.5 pl-9 pr-3 text-xs text-ink placeholder:text-ink-subtle focus:border-zinc-900 focus:outline-none"
               />
             </div>
           </div>
@@ -459,10 +642,10 @@ export function WorkspacePage() {
                     })
                   }
                   className={cn(
-                    "rounded-xl border p-3 text-left transition-colors hover:border-cyan-accent/50",
+                    "rounded-lg border p-3 text-left transition-colors hover:border-zinc-400",
                     discovery?.repository.full_name === r.full_name
-                      ? "border-cyan-accent/60 bg-cyan-accent/10"
-                      : "border-border-subtle bg-canvas/60",
+                      ? "border-zinc-900 bg-zinc-50"
+                      : "border-border-subtle bg-white",
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -470,9 +653,9 @@ export function WorkspacePage() {
                       {r.full_name}
                     </span>
                     {r.private ? (
-                      <Lock className="h-3 w-3 shrink-0 text-amber-accent" />
+                      <Lock className="h-3 w-3 shrink-0 text-amber-600" />
                     ) : (
-                      <Globe className="h-3 w-3 shrink-0 text-ink-subtle" />
+                      <Globe className="h-3 w-3 shrink-0 text-zinc-400" />
                     )}
                   </div>
                   <div className="mt-1 flex items-center gap-2 text-[10px] text-ink-muted">
@@ -495,7 +678,7 @@ export function WorkspacePage() {
                 type="button"
                 disabled={repoPage <= 1 || reposLoading}
                 onClick={() => setRepoPage((p) => Math.max(1, p - 1))}
-                className="rounded-lg border border-border-subtle px-2.5 py-1 text-ink-secondary disabled:opacity-40"
+                className="rounded-md border border-border-subtle bg-white px-2.5 py-1 text-ink-secondary disabled:opacity-40"
               >
                 Previous
               </button>
@@ -504,7 +687,7 @@ export function WorkspacePage() {
                 type="button"
                 disabled={!repoHasNext || reposLoading}
                 onClick={() => setRepoPage((p) => p + 1)}
-                className="rounded-lg border border-border-subtle px-2.5 py-1 text-ink-secondary disabled:opacity-40"
+                className="rounded-md border border-border-subtle bg-white px-2.5 py-1 text-ink-secondary disabled:opacity-40"
               >
                 Next
               </button>
@@ -512,84 +695,6 @@ export function WorkspacePage() {
           )}
         </section>
       )}
-
-      {/* 3. Public GitHub Repository URL */}
-      <section className="surface-card space-y-3 rounded-2xl p-5 sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <label
-            htmlFor="github-repo-url"
-            className="text-xs font-semibold uppercase tracking-wider text-ink-secondary"
-          >
-            Public GitHub Repository URL
-          </label>
-          <button
-            type="button"
-            disabled={discovering || analyzing}
-            onClick={() =>
-              void handleDiscover({
-                repo_url: "https://github.com/sindhujamerugu/ChangeLens",
-              })
-            }
-            className="rounded-lg border border-cyan-accent/30 bg-cyan-accent/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-accent/20"
-          >
-            Load sindhujamerugu/ChangeLens
-          </button>
-        </div>
-
-        <form onSubmit={handleUrlSubmit} className="flex flex-col gap-2 sm:flex-row">
-          <input
-            id="github-repo-url"
-            type="url"
-            value={repoUrl}
-            disabled={discovering || analyzing}
-            onChange={(e) => {
-              setRepoUrl(e.target.value);
-              setDiscoverError(null);
-            }}
-            placeholder="https://github.com/owner/repository"
-            className="flex-1 rounded-xl border border-border-strong bg-canvas/85 px-4 py-3 font-mono text-sm text-ink placeholder:text-ink-subtle focus:border-cyan-accent/60 focus:outline-none focus:ring-2 focus:ring-cyan-accent/25"
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <button
-            type="submit"
-            disabled={discovering || analyzing}
-            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-cyan-accent/45 bg-cyan-accent/15 px-5 py-3 text-sm font-semibold text-cyan-100 transition-colors hover:bg-cyan-accent/25 disabled:opacity-55"
-          >
-            <Search className="h-4 w-4" />
-            {discovering ? "Fetching…" : "Load Repository"}
-          </button>
-        </form>
-
-        {recentGitHubUrls.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
-            <span className="text-ink-subtle">Recent:</span>
-            {recentGitHubUrls.slice(0, 5).map((r) => (
-              <button
-                key={r.path}
-                type="button"
-                disabled={discovering || analyzing}
-                onClick={() => void handleDiscover({ repo_url: r.path })}
-                className="rounded-lg border border-border-subtle bg-canvas/70 px-2 py-0.5 font-mono text-ink-secondary hover:border-cyan-accent/45"
-              >
-                {r.path.replace("https://github.com/", "")}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {discoverError && (
-          <ErrorPanel
-            error={discoverError}
-            onDismiss={() => setDiscoverError(null)}
-            onRetry={() =>
-              repoUrl.trim()
-                ? void handleDiscover({ repo_url: repoUrl.trim() })
-                : undefined
-            }
-          />
-        )}
-      </section>
 
       {/* 4. Discovered Repository & Automatic Latest Two Commits */}
       {discovery && (
@@ -617,7 +722,7 @@ export function WorkspacePage() {
                   )}
                 </span>
                 {discovery.repository.language && (
-                  <span className="rounded-md border border-cyan-accent/30 bg-cyan-accent/10 px-2 py-0.5 text-[10px] text-cyan-200">
+                  <span className="rounded-md border border-cyan-accent/30 bg-cyan-accent/10 px-2 py-0.5 text-[10px] text-sky-800">
                     {discovery.repository.language}
                   </span>
                 )}
@@ -625,7 +730,7 @@ export function WorkspacePage() {
                   href={discovery.repository.html_url}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:text-cyan-200"
+                  className="inline-flex items-center gap-1 text-[11px] text-sky-700 hover:text-sky-800"
                 >
                   GitHub <ExternalLink className="h-3 w-3" />
                 </a>
@@ -694,7 +799,7 @@ export function WorkspacePage() {
                 <div
                   key={w}
                   role="alert"
-                  className="flex items-start gap-2 rounded-xl border border-amber-accent/40 bg-amber-accent/10 px-3.5 py-2.5 text-xs text-amber-100"
+                  className="flex items-start gap-2 rounded-xl border border-amber-accent/40 bg-amber-accent/10 px-3.5 py-2.5 text-xs text-amber-900"
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-accent" />
                   <span>{w}</span>
@@ -706,7 +811,7 @@ export function WorkspacePage() {
           {/* Auto-detected consecutive commits */}
           {discovery.auto_comparison && (
             <div className="space-y-2">
-              <div className="flex items-center gap-2 text-xs font-medium text-emerald-200">
+              <div className="flex items-center gap-2 text-xs font-medium text-emerald-800">
                 <CheckCircle2 className="h-4 w-4 text-emerald-accent" />
                 <span>
                   Automatic comparison on{" "}
@@ -735,7 +840,7 @@ export function WorkspacePage() {
           {/* Merge commit policy (b): explicit parent selection required */}
           {discovery.is_merge_commit && discovery.latest_commit && (
             <div className="space-y-3 rounded-xl border border-amber-accent/35 bg-canvas/60 p-4">
-              <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+              <div className="flex items-center gap-2 text-xs font-semibold text-amber-800">
                 <GitMerge className="h-4 w-4" />
                 <span>
                   Merge Commit Detected — Select Explicit Parent Commit to Compare
@@ -762,7 +867,7 @@ export function WorkspacePage() {
                       )}
                     >
                       <div className="flex items-center justify-between gap-2 text-[10px]">
-                        <span className="font-semibold uppercase tracking-wider text-cyan-300">
+                        <span className="font-semibold uppercase tracking-wider text-sky-700">
                           Parent #{idx + 1}
                           {idx === 0 ? " (mainline)" : " (merged branch)"}
                         </span>
@@ -805,7 +910,7 @@ export function WorkspacePage() {
 
           {/* Options */}
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-cyan-accent/30 bg-cyan-accent/5 p-3.5">
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-teal-200 bg-gradient-to-br from-teal-50/75 to-white p-4 transition-colors hover:border-teal-300">
               <input
                 type="checkbox"
                 checked={includeGraph}
@@ -815,11 +920,11 @@ export function WorkspacePage() {
                   setIncludeGraph(checked);
                   if (!checked) setIncludeRisk(false);
                 }}
-                className="mt-1 h-4 w-4 accent-cyan-400"
+                className="mt-1 h-4 w-4 accent-teal-600"
               />
               <div className="space-y-0.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                  <GitGraph className="h-3.5 w-3.5 text-cyan-accent" />
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-teal-950">
+                  <GitGraph className="h-3.5 w-3.5 text-teal-600" />
                   Include Dependency Graph &amp; Impact
                 </div>
                 <p className="text-[11px] text-ink-muted">
@@ -830,10 +935,10 @@ export function WorkspacePage() {
 
             <label
               className={cn(
-                "flex items-start gap-3 rounded-xl border p-3.5",
+                "flex items-start gap-3 rounded-xl border p-4 transition-colors",
                 includeGraph
-                  ? "cursor-pointer border-amber-accent/30 bg-amber-accent/5"
-                  : "cursor-not-allowed border-border-subtle opacity-60",
+                  ? "cursor-pointer border-indigo-200 bg-gradient-to-br from-indigo-50/75 to-white hover:border-indigo-300"
+                  : "cursor-not-allowed border-border-subtle bg-canvas/50 opacity-60",
               )}
             >
               <input
@@ -841,11 +946,11 @@ export function WorkspacePage() {
                 checked={includeGraph && includeRisk}
                 disabled={analyzing || !includeGraph}
                 onChange={(e) => setIncludeRisk(e.target.checked)}
-                className="mt-1 h-4 w-4 accent-amber-400"
+                className="mt-1 h-4 w-4 accent-indigo-600"
               />
               <div className="space-y-0.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                  <ShieldAlert className="h-3.5 w-3.5 text-amber-accent" />
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-950">
+                  <ShieldAlert className="h-3.5 w-3.5 text-indigo-600" />
                   Include Risk Assessment
                 </div>
                 <p className="text-[11px] text-ink-muted">

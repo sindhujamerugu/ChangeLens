@@ -23,6 +23,9 @@ use tokio::sync::RwLock;
 
 pub const SESSION_COOKIE_NAME: &str = "changelens_session";
 const OAUTH_STATE_TTL_SECS: u64 = 600;
+const MAX_PENDING_OAUTH_STATES: usize = 1024;
+const SESSION_TTL_SECS: u64 = 24 * 60 * 60;
+const MAX_SESSIONS: usize = 256;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
@@ -131,6 +134,8 @@ pub struct GitHubSession {
     access_token: String,
     pub user: GitHubUserDto,
     pub session_key: String,
+    created_at_secs: u64,
+    last_accessed_at_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +183,16 @@ impl GitHubState {
         let now = unix_now_secs();
         let mut map = self.pending_states.write().await;
         map.retain(|_, v| now.saturating_sub(v.created_at_secs) < OAUTH_STATE_TTL_SECS);
+        while map.len() >= MAX_PENDING_OAUTH_STATES {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.created_at_secs)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
         map.insert(
             state.clone(),
             PendingOAuthState {
@@ -209,27 +224,101 @@ impl GitHubState {
         access_token: String,
         user: GitHubUserDto,
     ) -> Result<String, GitHubError> {
+        self.create_session_at(access_token, user, unix_now_secs(), MAX_SESSIONS)
+            .await
+    }
+
+    async fn create_session_at(
+        &self,
+        access_token: String,
+        user: GitHubUserDto,
+        now_secs: u64,
+        max_sessions: usize,
+    ) -> Result<String, GitHubError> {
         let session_id = random_hex_32()?;
         let session_key = random_hex_16()?;
-        let mut map = self.sessions.write().await;
-        map.insert(
-            session_id.clone(),
-            GitHubSession {
-                access_token,
-                user,
-                session_key,
-            },
-        );
+        let mut evicted_keys: Vec<String> = Vec::new();
+        {
+            let mut map = self.sessions.write().await;
+            Self::prune_expired_locked(&mut map, now_secs, SESSION_TTL_SECS, &mut evicted_keys);
+            while map.len() >= max_sessions && max_sessions > 0 {
+                let Some(oldest_id) = map
+                    .iter()
+                    .min_by_key(|(_, s)| (s.last_accessed_at_secs, s.created_at_secs))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(evicted) = map.remove(&oldest_id) {
+                    evicted_keys.push(evicted.session_key);
+                }
+            }
+            map.insert(
+                session_id.clone(),
+                GitHubSession {
+                    access_token,
+                    user,
+                    session_key,
+                    created_at_secs: now_secs,
+                    last_accessed_at_secs: now_secs,
+                },
+            );
+        }
+        self.remove_session_cache_dirs(&evicted_keys);
         Ok(session_id)
     }
 
     pub async fn get_session(&self, headers: &HeaderMap) -> Option<(String, GitHubSession)> {
+        self.get_session_at(headers, unix_now_secs()).await
+    }
+
+    async fn get_session_at(
+        &self,
+        headers: &HeaderMap,
+        now_secs: u64,
+    ) -> Option<(String, GitHubSession)> {
         let cookie_val = extract_cookie(headers, SESSION_COOKIE_NAME)?;
         if cookie_val.len() != 64 || !cookie_val.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let map = self.sessions.read().await;
-        map.get(&cookie_val).cloned().map(|s| (cookie_val, s))
+        let mut evicted_keys: Vec<String> = Vec::new();
+        let result = {
+            let mut map = self.sessions.write().await;
+            Self::prune_expired_locked(&mut map, now_secs, SESSION_TTL_SECS, &mut evicted_keys);
+            if let Some(session) = map.get_mut(&cookie_val) {
+                session.last_accessed_at_secs = now_secs;
+                Some((cookie_val, session.clone()))
+            } else {
+                None
+            }
+        };
+        self.remove_session_cache_dirs(&evicted_keys);
+        result
+    }
+
+    fn prune_expired_locked(
+        map: &mut BTreeMap<String, GitHubSession>,
+        now_secs: u64,
+        ttl_secs: u64,
+        evicted_keys: &mut Vec<String>,
+    ) {
+        let expired: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| now_secs.saturating_sub(s.created_at_secs) >= ttl_secs)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in expired {
+            if let Some(removed) = map.remove(&id) {
+                evicted_keys.push(removed.session_key);
+            }
+        }
+    }
+
+    fn remove_session_cache_dirs(&self, keys: &[String]) {
+        for key in keys {
+            let dir = self.config.cache_dir.join("sessions").join(key);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     pub async fn delete_session(&self, headers: &HeaderMap) -> Option<GitHubSession> {
@@ -1264,5 +1353,131 @@ mod tests {
         })
         .unwrap();
         assert!(!status_json.contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn sessions_expire_after_ttl_and_cannot_be_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GitHubConfig::unconfigured();
+        cfg.cache_dir = dir.path().to_path_buf();
+        let state = GitHubState::new(cfg);
+
+        let sid = state
+            .create_session_at(
+                "tok".to_string(),
+                GitHubUserDto {
+                    login: "alice".to_string(),
+                    avatar_url: String::new(),
+                },
+                1_000,
+                MAX_SESSIONS,
+            )
+            .await
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}={sid}").parse().unwrap(),
+        );
+
+        // Create a dummy session cache directory to confirm cleanup on expiry.
+        let (_, active_sess) = state.get_session_at(&headers, 1_500).await.unwrap();
+        let sess_dir = dir.path().join("sessions").join(&active_sess.session_key);
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        assert!(sess_dir.exists());
+
+        // Still valid right before TTL boundary.
+        assert!(
+            state
+                .get_session_at(&headers, 1_000 + SESSION_TTL_SECS - 1)
+                .await
+                .is_some()
+        );
+        // Expired at TTL boundary: rejected and cache dir removed.
+        assert!(
+            state
+                .get_session_at(&headers, 1_000 + SESSION_TTL_SECS)
+                .await
+                .is_none()
+        );
+        assert!(!sess_dir.exists());
+        // Cannot be reused even if queried again with an earlier timestamp.
+        assert!(state.get_session_at(&headers, 1_200).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_capacity_evicts_least_recently_used_and_preserves_active() {
+        let state = GitHubState::new(GitHubConfig::unconfigured());
+        let s1 = state
+            .create_session_at(
+                "t1".to_string(),
+                GitHubUserDto {
+                    login: "u1".to_string(),
+                    avatar_url: String::new(),
+                },
+                100,
+                2,
+            )
+            .await
+            .unwrap();
+        let s2 = state
+            .create_session_at(
+                "t2".to_string(),
+                GitHubUserDto {
+                    login: "u2".to_string(),
+                    avatar_url: String::new(),
+                },
+                101,
+                2,
+            )
+            .await
+            .unwrap();
+
+        let cookie = |id: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::COOKIE,
+                format!("{SESSION_COOKIE_NAME}={id}").parse().unwrap(),
+            );
+            h
+        };
+
+        // Touch s1 so s2 becomes least recently accessed.
+        assert!(state.get_session_at(&cookie(&s1), 150).await.is_some());
+
+        let s3 = state
+            .create_session_at(
+                "t3".to_string(),
+                GitHubUserDto {
+                    login: "u3".to_string(),
+                    avatar_url: String::new(),
+                },
+                200,
+                2,
+            )
+            .await
+            .unwrap();
+
+        assert!(state.get_session_at(&cookie(&s1), 201).await.is_some());
+        assert!(state.get_session_at(&cookie(&s3), 201).await.is_some());
+        assert!(state.get_session_at(&cookie(&s2), 201).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_session_cookies_are_rejected() {
+        let state = GitHubState::new(GitHubConfig::unconfigured());
+        for bad in [
+            "",
+            "short",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::COOKIE,
+                format!("{SESSION_COOKIE_NAME}={bad}").parse().unwrap(),
+            );
+            assert!(state.get_session(&h).await.is_none());
+        }
     }
 }

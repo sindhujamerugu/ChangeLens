@@ -19,10 +19,20 @@ export interface HistorySummary {
   dataCompletenessPct: number | null;
 }
 
+export interface GitHubHistoryMeta {
+  owner: string;
+  repo: string;
+  branch: string;
+  base_sha: string;
+  target_sha: string;
+}
+
 export interface AnalysisHistoryEntry {
   id: string;
   createdAt: string;
   request: Required<AnalyzeApiRequest>;
+  /** Present for runs initiated through the GitHub-first workflow so Re-run preserves branch/SHAs. */
+  github?: GitHubHistoryMeta;
   summary: HistorySummary;
   /** Stored only when serialized JSON stays within storage safeguard limits. */
   response: AnalyzeApiResponse | null;

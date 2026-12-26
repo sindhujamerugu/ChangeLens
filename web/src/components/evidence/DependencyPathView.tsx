@@ -29,7 +29,7 @@ export function DependencyPathView({
     <div className="space-y-2">
       <div className="flex items-center justify-between text-[11px] text-ink-subtle">
         <span>Caller → Callee evidence chain</span>
-        <span className="font-mono text-cyan-300">
+        <span className="font-mono text-sky-700">
           {hopDistance} {hopDistance === 1 ? "hop" : "hops"}
         </span>
       </div>
@@ -72,7 +72,7 @@ export function DependencyPathView({
             <ArrowDown className="h-3 w-3 text-violet-accent/80" />
             <span>calls matched changed function</span>
           </div>
-          <div className="flex items-center gap-2 rounded-xl border border-dashed border-violet-accent/40 bg-violet-accent/5 px-3 py-2.5 text-xs text-violet-200">
+          <div className="flex items-center gap-2 rounded-xl border border-dashed border-violet-accent/40 bg-violet-accent/5 px-3 py-2.5 text-xs text-indigo-800">
             <GitCommitHorizontal className="h-4 w-4 shrink-0 text-violet-accent" />
             <span>
               Changed function target (target symbol identity is not included in{" "}

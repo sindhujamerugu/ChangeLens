@@ -10,12 +10,12 @@ interface CompletenessBarProps {
 function statusSegmentClass(status: RiskFactorDto["status"]): string {
   switch (status) {
     case "Available":
-      return "bg-emerald-accent/80 border-emerald-accent";
+      return "bg-emerald-500 border-emerald-600";
     case "Partial":
-      return "bg-amber-accent/65 border-amber-accent";
+      return "bg-amber-400 border-amber-500";
     case "Unavailable":
     default:
-      return "bg-slate-accent/25 border-slate-accent/60 border-dashed";
+      return "bg-zinc-200 border-zinc-300 border-dashed";
   }
 }
 
@@ -31,7 +31,7 @@ export function CompletenessBar({
     .reduce((sum, f) => sum + f.base_weight, 0);
 
   return (
-    <div className="surface-card flex flex-col justify-between gap-4 rounded-2xl p-6">
+    <div className="surface-card flex h-full flex-col justify-between gap-4 rounded-xl p-5">
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-subtle">
@@ -44,7 +44,7 @@ export function CompletenessBar({
 
         <p className="text-xs text-ink-muted">
           Available base weight:{" "}
-          <strong className="font-mono text-emerald-300">
+          <strong className="font-mono text-emerald-700">
             {availableWeight}
           </strong>{" "}
           / 100 · Excluded (Partial/Unavailable):{" "}
@@ -53,9 +53,8 @@ export function CompletenessBar({
           </strong>
         </p>
 
-        {/* Segmented weight bar */}
         <div
-          className="mt-3 flex h-5 w-full overflow-hidden rounded-lg border border-border-subtle bg-canvas/80 p-0.5 gap-0.5"
+          className="mt-3 flex h-4 w-full gap-0.5 overflow-hidden rounded-md border border-border-subtle bg-canvas p-0.5"
           aria-label="Factor weight availability breakdown"
         >
           {factors.map((f) => (
@@ -64,7 +63,7 @@ export function CompletenessBar({
               style={{ width: `${f.base_weight}%` }}
               title={`${f.kind}: ${f.status} (base weight ${f.base_weight})`}
               className={cn(
-                "h-full rounded-sm border transition-all",
+                "h-full rounded-[3px] border transition-all",
                 statusSegmentClass(f.status),
               )}
             />
@@ -76,7 +75,7 @@ export function CompletenessBar({
             <span key={f.kind} className="inline-flex items-center gap-1.5">
               <span
                 className={cn(
-                  "h-2 w-2 rounded-xs border",
+                  "h-2 w-2 rounded-[2px] border",
                   statusSegmentClass(f.status),
                 )}
               />
@@ -88,9 +87,8 @@ export function CompletenessBar({
         </div>
       </div>
 
-      {/* Mandatory completeness interpretation guard */}
-      <div className="flex items-start gap-2 rounded-xl border border-cyan-accent/25 bg-cyan-accent/5 p-3 text-[11px] leading-relaxed text-cyan-100">
-        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-accent" />
+      <div className="flex items-start gap-2 rounded-xl border border-indigo-200 bg-gradient-to-r from-indigo-50/80 to-violet-50/60 p-3 text-[11px] leading-relaxed text-indigo-950">
+        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600" />
         <span>
           <strong>What this means:</strong>{" "}
           <code className="font-mono">data_completeness_pct</code> measures only

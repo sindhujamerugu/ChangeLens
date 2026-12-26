@@ -12,9 +12,9 @@ interface SymbolIdentityPanelProps {
 function confidenceTone(conf: SymbolIdDto["crate_confidence"]): string {
   switch (conf) {
     case "Conventional":
-      return "border-emerald-accent/30 bg-emerald-accent/10 text-emerald-300";
+      return "border-emerald-accent/30 bg-emerald-accent/10 text-emerald-700";
     case "Heuristic":
-      return "border-amber-accent/30 bg-amber-accent/10 text-amber-200";
+      return "border-amber-accent/30 bg-amber-accent/10 text-amber-800";
     case "Unowned":
     default:
       return "border-slate-accent/35 bg-slate-accent/15 text-ink-muted";

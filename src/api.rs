@@ -4,6 +4,7 @@
 //! - `GET /health` — server health and application version.
 //! - `POST /api/analyze` — commit-based change, impact, and risk analysis.
 
+use crate::automation::{AutomationConfig, AutomationState, JobStatus, ParsedWebhookEvent};
 use crate::git::{
     self, BranchInfo, ChurnStatus, CommitInfo, DiffStatus, LineRange, RepoDiscovery,
     SuggestedComparison,
@@ -13,17 +14,19 @@ use crate::graph::{FileOwnership, ModuleDiagnostic, ResolutionMethod};
 use crate::impact::{CallStep, DiffSide, ImpactedFunction, MatchResult, SkippedChanged};
 use crate::parser::{CallKind, CrateConfidence, ImplContext, ModuleResolutionStatus, SymbolId};
 use crate::pipeline::{
-    self, AnalysisCoverage, AnalysisError, AnalysisReport, AnalysisStatus, AnalyzeRequest,
-    FunctionChangeKind, LanguageFileCount, UnsupportedChangedFile,
+    self, AnalysisCoverage, AnalysisDiagnostic, AnalysisError, AnalysisReport, AnalysisStatus,
+    AnalyzeRequest, FunctionChangeKind, LanguageFileCount, UnsupportedChangedFile,
 };
 use crate::scorer::{
-    EvidenceStatus, RiskAssessment, RiskEvidence, RiskFactor, RiskLevel, SignalNature,
+    EvidenceStatus, RiskAssessment, RiskEvidence, RiskFactor, RiskIntelligenceReport, RiskLevel,
+    SignalNature,
 };
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -33,6 +36,9 @@ use tokio::sync::Semaphore;
 /// Maximum accepted JSON request body size (64 KiB).
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
+/// Maximum accepted GitHub webhook payload size (256 KiB).
+pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
+
 /// Default maximum number of concurrent analysis tasks.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 
@@ -41,6 +47,7 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 pub struct AppState {
     concurrency_limit: Arc<Semaphore>,
     pub github: GitHubState,
+    pub automation: AutomationState,
 }
 
 impl AppState {
@@ -50,9 +57,24 @@ impl AppState {
 
     pub fn with_github(max_concurrency: usize, github: GitHubState) -> Self {
         let limit = max_concurrency.max(1);
+        let automation = AutomationState::new(AutomationConfig::from_env(limit));
         AppState {
             concurrency_limit: Arc::new(Semaphore::new(limit)),
             github,
+            automation,
+        }
+    }
+
+    pub fn with_automation(
+        max_concurrency: usize,
+        github: GitHubState,
+        automation: AutomationState,
+    ) -> Self {
+        let limit = max_concurrency.max(1);
+        AppState {
+            concurrency_limit: Arc::new(Semaphore::new(limit)),
+            github,
+            automation,
         }
     }
 }
@@ -65,7 +87,11 @@ impl Default for AppState {
 
 /// Build the Axum [`Router`] for both the server binary and integration tests.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let webhook_route = Router::new()
+        .route("/api/github/webhook", post(github_webhook_handler))
+        .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES));
+
+    let api_routes = Router::new()
         .route("/health", get(health_handler))
         .route("/api/github/status", get(github_status_handler))
         .route("/api/github/auth/start", get(github_auth_start_handler))
@@ -74,10 +100,34 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/github/repos", get(github_repos_handler))
         .route("/api/github/repo/discover", post(github_discover_handler))
         .route("/api/github/analyze", post(github_analyze_handler))
+        .route("/api/automation/status", get(automation_status_handler))
+        .route(
+            "/api/automation/repos",
+            get(automation_list_repos_handler).post(automation_connect_repo_handler),
+        )
+        .route(
+            "/api/automation/repos/{owner}/{repo}",
+            patch(automation_update_repo_handler).delete(automation_disconnect_repo_handler),
+        )
+        .route(
+            "/api/automation/repos/{owner}/{repo}/analyze",
+            post(automation_manual_analyze_handler),
+        )
+        .route("/api/automation/jobs", get(automation_list_jobs_handler))
+        .route("/api/automation/jobs/{id}", get(automation_get_job_handler))
+        .route(
+            "/api/automation/jobs/{id}/cancel",
+            post(automation_cancel_job_handler),
+        )
+        .route(
+            "/api/automation/jobs/{id}/retry",
+            post(automation_retry_job_handler),
+        )
         .route("/api/repo/discover", post(discover_repo_handler))
         .route("/api/analyze", post(analyze_handler))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES));
+
+    api_routes.merge(webhook_route).with_state(state)
 }
 
 #[derive(Debug, Deserialize)]
@@ -449,6 +499,25 @@ impl From<&LanguageFileCount> for LanguageFileCountDto {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AnalysisDiagnosticDto {
+    pub file: String,
+    pub stage: String,
+    pub category: String,
+    pub message: String,
+}
+
+impl From<&AnalysisDiagnostic> for AnalysisDiagnosticDto {
+    fn from(d: &AnalysisDiagnostic) -> Self {
+        AnalysisDiagnosticDto {
+            file: d.file.clone(),
+            stage: d.stage.clone(),
+            category: d.category.clone(),
+            message: d.message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct AnalysisCoverageDto {
     pub analysis_status: &'static str,
     pub supported_languages: Vec<String>,
@@ -457,6 +526,7 @@ pub struct AnalysisCoverageDto {
     pub unsupported_file_count: usize,
     pub language_counts: Vec<LanguageFileCountDto>,
     pub unsupported_files: Vec<UnsupportedChangedFileDto>,
+    pub diagnostics: Vec<AnalysisDiagnosticDto>,
 }
 
 impl From<&AnalysisCoverage> for AnalysisCoverageDto {
@@ -482,6 +552,11 @@ impl From<&AnalysisCoverage> for AnalysisCoverageDto {
                 .unsupported_files
                 .iter()
                 .map(UnsupportedChangedFileDto::from)
+                .collect(),
+            diagnostics: c
+                .diagnostics
+                .iter()
+                .map(AnalysisDiagnosticDto::from)
                 .collect(),
         }
     }
@@ -532,12 +607,25 @@ pub struct ChangedFunctionDto {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ResolutionMetricsDto {
+    pub total_call_sites: usize,
+    pub resolved_call_sites: usize,
+    pub ambiguous_call_sites: usize,
+    pub unsupported_call_sites: usize,
+    pub unresolved_call_sites: usize,
+    pub external_call_sites: usize,
+    pub internal_unresolved_call_sites: usize,
+    pub resolution_ratio_pct: Option<u8>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct GraphStatsDto {
     pub crate_root_count: usize,
     pub node_count: usize,
     pub edge_count: usize,
     pub unresolved_call_count: usize,
     pub skipped_change_count: usize,
+    pub resolution_metrics: ResolutionMetricsDto,
 }
 
 #[derive(Debug, Serialize)]
@@ -715,6 +803,46 @@ impl From<&ModuleDiagnostic> for ModuleDiagnosticDto {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AnalysisConfidenceDto {
+    pub score_pct: u8,
+    pub band: &'static str,
+    pub language_coverage_pct: u8,
+    pub factor_availability_pct: u8,
+    pub resolution_ratio_pct: Option<u8>,
+    pub match_completeness_pct: Option<u8>,
+    pub reasons: Vec<String>,
+    pub disclaimer: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RiskDimensionScoreDto {
+    pub kind: &'static str,
+    pub status: &'static str,
+    pub base_weight: u8,
+    pub normalized_score: Option<u8>,
+    pub weighted_contribution: Option<u8>,
+    pub explanation: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RiskDriverDto {
+    pub dimension: &'static str,
+    pub direction: &'static str,
+    pub contribution_pts: Option<u8>,
+    pub explanation: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoricalValidationDto {
+    pub feasible: bool,
+    pub commits_inspected: usize,
+    pub fix_keyword_commits: usize,
+    pub revert_commits: usize,
+    pub truncated: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct RiskAssessmentDto {
     pub disclaimer: &'static str,
     pub score: Option<u8>,
@@ -723,6 +851,15 @@ pub struct RiskAssessmentDto {
     pub factors: Vec<RiskFactorDto>,
     pub summary_facts: RiskSummaryFactsDto,
     pub caveats: Vec<String>,
+    pub risk_category: Option<&'static str>,
+    pub intelligence_score: Option<u8>,
+    pub guardrail_applied: Option<String>,
+    pub confidence: Option<AnalysisConfidenceDto>,
+    pub dimensions: Vec<RiskDimensionScoreDto>,
+    pub drivers: Vec<RiskDriverDto>,
+    pub summary_explanation: Option<String>,
+    pub limitations: Vec<String>,
+    pub historical_validation: Option<HistoricalValidationDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -779,9 +916,88 @@ pub struct RiskSummaryFactsDto {
     pub skipped_change_count: usize,
 }
 
-fn map_risk_assessment(a: &RiskAssessment, collection_caveats: &[String]) -> RiskAssessmentDto {
+fn map_risk_assessment(
+    a: &RiskAssessment,
+    intelligence: Option<&RiskIntelligenceReport>,
+    collection_caveats: &[String],
+) -> RiskAssessmentDto {
     let mut caveats: Vec<String> = collection_caveats.to_vec();
     caveats.extend(a.caveats.iter().cloned());
+
+    let (
+        risk_category,
+        intelligence_score,
+        guardrail_applied,
+        confidence,
+        dimensions,
+        drivers,
+        summary_explanation,
+        limitations,
+        historical_validation,
+    ) = match intelligence {
+        Some(intel) => (
+            Some(intel.category.as_str()),
+            intel.score,
+            intel.guardrail_applied.clone(),
+            Some(AnalysisConfidenceDto {
+                score_pct: intel.confidence.score_pct,
+                band: intel.confidence.band.as_str(),
+                language_coverage_pct: intel.confidence.language_coverage_pct,
+                factor_availability_pct: intel.confidence.factor_availability_pct,
+                resolution_ratio_pct: intel.confidence.resolution_ratio_pct,
+                match_completeness_pct: intel.confidence.match_completeness_pct,
+                reasons: intel.confidence.reasons.clone(),
+                disclaimer: intel.confidence.disclaimer,
+            }),
+            intel
+                .dimensions
+                .iter()
+                .map(|d| RiskDimensionScoreDto {
+                    kind: d.kind.as_str(),
+                    status: match d.status {
+                        EvidenceStatus::Available => "Available",
+                        EvidenceStatus::Partial => "Partial",
+                        EvidenceStatus::Unavailable => "Unavailable",
+                    },
+                    base_weight: d.base_weight,
+                    normalized_score: d.normalized_score,
+                    weighted_contribution: d.weighted_contribution,
+                    explanation: d.explanation.clone(),
+                })
+                .collect(),
+            intel
+                .drivers
+                .iter()
+                .map(|dr| RiskDriverDto {
+                    dimension: dr.dimension,
+                    direction: dr.direction,
+                    contribution_pts: dr.contribution_pts,
+                    explanation: dr.explanation.clone(),
+                })
+                .collect(),
+            Some(intel.summary_explanation.clone()),
+            intel.limitations.clone(),
+            Some(HistoricalValidationDto {
+                feasible: intel.historical_validation.feasible,
+                commits_inspected: intel.historical_validation.commits_inspected,
+                fix_keyword_commits: intel.historical_validation.fix_keyword_commits,
+                revert_commits: intel.historical_validation.revert_commits,
+                truncated: intel.historical_validation.truncated,
+                summary: intel.historical_validation.summary.clone(),
+            }),
+        ),
+        None => (
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        ),
+    };
 
     RiskAssessmentDto {
         disclaimer: "Risk score is a review-priority heuristic, not a probability that the code contains a bug.",
@@ -804,6 +1020,15 @@ fn map_risk_assessment(a: &RiskAssessment, collection_caveats: &[String]) -> Ris
             skipped_change_count: a.summary_facts.skipped_change_count,
         },
         caveats,
+        risk_category,
+        intelligence_score,
+        guardrail_applied,
+        confidence,
+        dimensions,
+        drivers,
+        summary_explanation,
+        limitations,
+        historical_validation,
     }
 }
 
@@ -947,6 +1172,18 @@ fn map_report_to_response(report: &AnalysisReport) -> AnalyzeApiResponse {
             edge_count: p2.edge_count,
             unresolved_call_count: p2.impact_result.unresolved_calls.len(),
             skipped_change_count: p2.all_skipped.len(),
+            resolution_metrics: ResolutionMetricsDto {
+                total_call_sites: p2.resolution_metrics.total_call_sites,
+                resolved_call_sites: p2.resolution_metrics.resolved_call_sites,
+                ambiguous_call_sites: p2.resolution_metrics.ambiguous_call_sites,
+                unsupported_call_sites: p2.resolution_metrics.unsupported_call_sites,
+                unresolved_call_sites: p2.resolution_metrics.unresolved_call_sites,
+                external_call_sites: p2.resolution_metrics.external_call_sites,
+                internal_unresolved_call_sites: p2
+                    .resolution_metrics
+                    .internal_unresolved_call_sites,
+                resolution_ratio_pct: p2.resolution_metrics.resolution_ratio_pct,
+            },
         });
 
         for (cref, m) in &p2.match_entries {
@@ -1050,7 +1287,11 @@ fn map_report_to_response(report: &AnalysisReport) -> AnalyzeApiResponse {
     let risk_assessment = report.phase3.as_ref().map(|p3| {
         caveats.extend(p3.collection_caveats.iter().cloned());
         caveats.extend(p3.assessment.caveats.iter().cloned());
-        map_risk_assessment(&p3.assessment, &p3.collection_caveats)
+        map_risk_assessment(
+            &p3.assessment,
+            p3.intelligence.as_ref(),
+            &p3.collection_caveats,
+        )
     });
 
     let analysis_coverage = AnalysisCoverageDto::from(&report.coverage);
@@ -1524,5 +1765,680 @@ async fn analyze_handler(
             "INTERNAL_ERROR",
             "Analysis task terminated unexpectedly.",
         ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5 — GitHub Webhook & Automation Management Handlers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ConnectRepoRequest {
+    pub repo_url: Option<String>,
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub monitored_branches: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateRepoRequest {
+    pub enabled: Option<bool>,
+    pub monitored_branches: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListJobsQuery {
+    pub repo: Option<String>,
+    pub status: Option<String>,
+}
+
+fn parse_job_status(raw: &str) -> Option<JobStatus> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending" => Some(JobStatus::Pending),
+        "running" => Some(JobStatus::Running),
+        "completed" => Some(JobStatus::Completed),
+        "failed" => Some(JobStatus::Failed),
+        "cancelled" => Some(JobStatus::Cancelled),
+        _ => None,
+    }
+}
+
+fn map_json_rejection(rejection: JsonRejection) -> Response {
+    let status = rejection.status();
+    let code = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "UNSUPPORTED_MEDIA_TYPE",
+        _ => "INVALID_JSON",
+    };
+    error_response(status, code, rejection.body_text())
+}
+
+enum AutomationActor {
+    Admin,
+    Session(String),
+    LocalSingleUser,
+}
+
+async fn authorize_automation(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AutomationActor, Response> {
+    if let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(token) = auth_val.strip_prefix("Bearer ").map(str::trim)
+        && !token.is_empty()
+    {
+        if state.automation.verify_admin_token(token) {
+            return Ok(AutomationActor::Admin);
+        }
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_AUTOMATION_TOKEN",
+            "Invalid automation bearer token.",
+        ));
+    }
+
+    if let Some((_, session)) = state.github.get_session(headers).await {
+        return Ok(AutomationActor::Session(session.user.login));
+    }
+
+    if !state.automation.auth_required() {
+        return Ok(AutomationActor::LocalSingleUser);
+    }
+
+    Err(error_response(
+        StatusCode::UNAUTHORIZED,
+        "AUTOMATION_AUTH_REQUIRED",
+        "Authentication is required for automation endpoints.",
+    ))
+}
+
+fn check_repo_access(actor: &AutomationActor, connected_by: Option<&str>) -> Result<(), Response> {
+    match (actor, connected_by) {
+        (AutomationActor::Admin | AutomationActor::LocalSingleUser, _) => Ok(()),
+        (AutomationActor::Session(_), None) => Ok(()),
+        (AutomationActor::Session(user), Some(owner)) if owner.eq_ignore_ascii_case(user) => Ok(()),
+        (AutomationActor::Session(_), Some(_)) => Err(error_response(
+            StatusCode::FORBIDDEN,
+            "REPO_ACCESS_DENIED",
+            "You do not have permission to manage this repository.",
+        )),
+    }
+}
+
+fn webhook_source_key(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next().map(str::trim)
+        && !first.is_empty()
+        && first.len() <= 64
+    {
+        return first.to_string();
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && !xri.trim().is_empty()
+        && xri.trim().len() <= 64
+    {
+        return xri.trim().to_string();
+    }
+    "direct".to_string()
+}
+
+fn map_automation_err(msg: String) -> Response {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("store") || lower.contains("persistence") {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "PERSISTENCE_ERROR", msg)
+    } else {
+        error_response(StatusCode::BAD_REQUEST, "INVALID_AUTOMATION_REPO", msg)
+    }
+}
+
+async fn github_webhook_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let source_key = webhook_source_key(&headers);
+    if state.automation.is_invalid_sig_blocked(&source_key).await {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "WEBHOOK_INVALID_SIG_RATE_LIMITED",
+            "Too many invalid webhook signatures from this source. Please retry later.",
+        );
+    }
+
+    if !state.automation.webhook_configured() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WEBHOOK_SECRET_NOT_CONFIGURED",
+            "GITHUB_WEBHOOK_SECRET is not configured on the server.",
+        );
+    }
+
+    let sig_header = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+
+    match state.automation.verify_signature(&body, sig_header) {
+        Ok(true) => {}
+        Ok(false) => {
+            state.automation.record_invalid_signature(&source_key).await;
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_WEBHOOK_SIGNATURE",
+                "Webhook HMAC-SHA256 signature verification failed.",
+            );
+        }
+        Err(()) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "WEBHOOK_SECRET_NOT_CONFIGURED",
+                "GITHUB_WEBHOOK_SECRET is not configured on the server.",
+            );
+        }
+    }
+
+    // Separate valid-delivery rate bucket cannot be exhausted by invalid-signature floods.
+    if !state.automation.allow_valid_delivery().await {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "WEBHOOK_RATE_LIMITED",
+            "Valid webhook delivery rate limit exceeded. Please retry later.",
+        );
+    }
+
+    let delivery_id = headers
+        .get("x-github-delivery")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    if delivery_id.is_empty()
+        || delivery_id.len() > 128
+        || delivery_id.chars().any(char::is_control)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_DELIVERY_ID",
+            "Missing or invalid X-GitHub-Delivery header.",
+        );
+    }
+
+    let event = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    if event.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "MISSING_EVENT_HEADER",
+            "Missing X-GitHub-Event header.",
+        );
+    }
+
+    // Read-only duplicate check before parsing.
+    if state.automation.is_duplicate_delivery(delivery_id).await {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "duplicate",
+                "delivery_id": delivery_id,
+            })),
+        )
+            .into_response();
+    }
+
+    // Parse & validate payload BEFORE consuming the delivery ID.
+    let parsed = match crate::automation::parse_webhook_event(event, &body) {
+        Ok(p) => p,
+        Err(msg) => {
+            return error_response(StatusCode::BAD_REQUEST, "INVALID_WEBHOOK_PAYLOAD", msg);
+        }
+    };
+
+    // Consume delivery ID only after signature, headers, and payload all validated.
+    if !state.automation.record_delivery(delivery_id).await {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "duplicate",
+                "delivery_id": delivery_id,
+            })),
+        )
+            .into_response();
+    }
+
+    match parsed {
+        ParsedWebhookEvent::Ping => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "pong",
+                "delivery_id": delivery_id,
+            })),
+        )
+            .into_response(),
+        ParsedWebhookEvent::Ignored { reason } => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ignored",
+                "reason": reason,
+                "delivery_id": delivery_id,
+            })),
+        )
+            .into_response(),
+        ParsedWebhookEvent::Analyze {
+            owner,
+            repo,
+            branch,
+            event_type,
+            pr_number,
+            base_sha,
+            target_sha,
+        } => {
+            let Some(monitored) = state.automation.get_repo(&owner, &repo).await else {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "status": "ignored",
+                        "reason": format!("Repository '{owner}/{repo}' is not connected for automation."),
+                        "delivery_id": delivery_id,
+                    })),
+                )
+                    .into_response();
+            };
+            if !monitored.enabled {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "status": "ignored",
+                        "reason": format!("Automatic analysis is disabled for '{owner}/{repo}'."),
+                        "delivery_id": delivery_id,
+                    })),
+                )
+                    .into_response();
+            }
+            if !AutomationState::branch_matches(&monitored, &branch) {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "status": "ignored",
+                        "reason": format!("Branch '{branch}' is not in monitored branches for '{owner}/{repo}'."),
+                        "delivery_id": delivery_id,
+                    })),
+                )
+                    .into_response();
+            }
+
+            match state
+                .automation
+                .enqueue_job(
+                    state.github.clone(),
+                    &owner,
+                    &repo,
+                    &branch,
+                    &event_type,
+                    pr_number,
+                    &base_sha,
+                    &target_sha,
+                    Some(delivery_id.to_string()),
+                    true,
+                )
+                .await
+            {
+                Ok((job, true)) => (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "status": "queued",
+                        "job_id": job.id,
+                        "job": job,
+                    })),
+                )
+                    .into_response(),
+                Ok((job, false)) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "status": "duplicate_job",
+                        "job_id": job.id,
+                        "job": job,
+                    })),
+                )
+                    .into_response(),
+                Err(msg) => map_automation_err(msg),
+            }
+        }
+    }
+}
+
+async fn automation_status_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize_automation(&state, &headers).await {
+        return resp;
+    }
+    (StatusCode::OK, Json(state.automation.status_dto().await)).into_response()
+}
+
+async fn automation_list_repos_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let repos: Vec<_> = state
+        .automation
+        .list_repos()
+        .await
+        .into_iter()
+        .filter(|r| check_repo_access(&actor, r.connected_by.as_deref()).is_ok())
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "repositories": repos })),
+    )
+        .into_response()
+}
+
+async fn automation_connect_repo_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<ConnectRepoRequest>, JsonRejection>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let Json(body) = match payload {
+        Ok(b) => b,
+        Err(rej) => return map_json_rejection(rej),
+    };
+    let resolve_req = GitHubDiscoverApiRequest {
+        repo_url: body.repo_url,
+        owner: body.owner,
+        repo: body.repo,
+        branch: None,
+    };
+    let (owner, repo) = match resolve_owner_repo(&resolve_req) {
+        Ok(pair) => pair,
+        Err(err) => return map_github_error(err),
+    };
+
+    if let Some(existing) = state.automation.get_repo(&owner, &repo).await
+        && let Err(resp) = check_repo_access(&actor, existing.connected_by.as_deref())
+    {
+        return resp;
+    }
+
+    let session_user = match actor {
+        AutomationActor::Session(login) => Some(login),
+        _ => None,
+    };
+
+    match state
+        .automation
+        .connect_repo(
+            owner,
+            repo,
+            body.enabled,
+            body.monitored_branches,
+            session_user,
+        )
+        .await
+    {
+        Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
+        Err(msg) => map_automation_err(msg),
+    }
+}
+
+async fn automation_update_repo_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo)): Path<(String, String)>,
+    payload: Result<Json<UpdateRepoRequest>, JsonRejection>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let Json(body) = match payload {
+        Ok(b) => b,
+        Err(rej) => return map_json_rejection(rej),
+    };
+    if let Err(err) = github::validate_repo_segment(&owner, "owner") {
+        return map_github_error(err);
+    }
+    if let Err(err) = github::validate_repo_segment(&repo, "repo") {
+        return map_github_error(err);
+    }
+    if let Some(existing) = state.automation.get_repo(&owner, &repo).await
+        && let Err(resp) = check_repo_access(&actor, existing.connected_by.as_deref())
+    {
+        return resp;
+    }
+    match state
+        .automation
+        .update_repo(&owner, &repo, body.enabled, body.monitored_branches)
+        .await
+    {
+        Ok(Some(updated)) => (StatusCode::OK, Json(updated)).into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "REPO_NOT_CONNECTED",
+            format!("Repository '{owner}/{repo}' is not connected for automation."),
+        ),
+        Err(msg) => map_automation_err(msg),
+    }
+}
+
+async fn automation_disconnect_repo_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo)): Path<(String, String)>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if let Some(existing) = state.automation.get_repo(&owner, &repo).await
+        && let Err(resp) = check_repo_access(&actor, existing.connected_by.as_deref())
+    {
+        return resp;
+    }
+    match state.automation.disconnect_repo(&owner, &repo).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "disconnected": true })),
+        )
+            .into_response(),
+        Ok(false) => error_response(
+            StatusCode::NOT_FOUND,
+            "REPO_NOT_CONNECTED",
+            format!("Repository '{owner}/{repo}' is not connected for automation."),
+        ),
+        Err(msg) => map_automation_err(msg),
+    }
+}
+
+async fn automation_manual_analyze_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo)): Path<(String, String)>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = github::validate_repo_segment(&owner, "owner") {
+        return map_github_error(err);
+    }
+    if let Err(err) = github::validate_repo_segment(&repo, "repo") {
+        return map_github_error(err);
+    }
+    let Some(monitored) = state.automation.get_repo(&owner, &repo).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "REPO_NOT_CONNECTED",
+            format!("Repository '{owner}/{repo}' is not connected for automation."),
+        );
+    };
+    if let Err(resp) = check_repo_access(&actor, monitored.connected_by.as_deref()) {
+        return resp;
+    }
+    let branch_opt = monitored.monitored_branches.first().map(String::as_str);
+    let session = state.github.get_session(&headers).await.map(|(_, s)| s);
+    let discovery = match state
+        .github
+        .discover_repo(session.as_ref(), &owner, &repo, branch_opt)
+        .await
+    {
+        Ok(d) => d,
+        Err(err) => return map_github_error(err),
+    };
+    let Some(auto_cmp) = discovery.auto_comparison else {
+        return error_response(
+            StatusCode::CONFLICT,
+            "NO_AUTOMATIC_COMPARISON",
+            if discovery.is_merge_commit {
+                "Latest commit is a merge commit; explicit parent selection is required in Analyze Repo."
+            } else {
+                "Repository does not have two consecutive commits on the selected branch."
+            },
+        );
+    };
+
+    match state
+        .automation
+        .enqueue_job(
+            state.github.clone(),
+            &owner,
+            &repo,
+            &discovery.selected_branch,
+            "manual",
+            None,
+            &auto_cmp.base_commit.hash,
+            &auto_cmp.target_commit.hash,
+            None,
+            true,
+        )
+        .await
+    {
+        Ok((job, true)) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "status": "queued", "job": job })),
+        )
+            .into_response(),
+        Ok((job, false)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "duplicate_job", "job": job })),
+        )
+            .into_response(),
+        Err(msg) => map_automation_err(msg),
+    }
+}
+
+async fn automation_list_jobs_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListJobsQuery>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let status_filter = match query.status.as_deref() {
+        Some(s) if !s.trim().is_empty() => match parse_job_status(s) {
+            Some(st) => Some(st),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_JOB_STATUS",
+                    "Valid status values: pending, running, completed, failed, cancelled.",
+                );
+            }
+        },
+        _ => None,
+    };
+    let all_jobs = state
+        .automation
+        .list_jobs(query.repo.as_deref(), status_filter)
+        .await;
+    let mut visible = Vec::with_capacity(all_jobs.len());
+    for job in all_jobs {
+        let owner_opt = state
+            .automation
+            .get_repo(&job.owner, &job.repo)
+            .await
+            .and_then(|r| r.connected_by);
+        if check_repo_access(&actor, owner_opt.as_deref()).is_ok() {
+            visible.push(job);
+        }
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "jobs": visible }))).into_response()
+}
+
+async fn automation_get_job_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let Some(job) = state.automation.get_job(&id).await else {
+        return error_response(StatusCode::NOT_FOUND, "JOB_NOT_FOUND", "Job not found.");
+    };
+    if let Some(repo) = state.automation.get_repo(&job.owner, &job.repo).await
+        && let Err(resp) = check_repo_access(&actor, repo.connected_by.as_deref())
+    {
+        return resp;
+    }
+    (StatusCode::OK, Json(job)).into_response()
+}
+
+async fn automation_cancel_job_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if let Some(job) = state.automation.get_job(&id).await
+        && let Some(repo) = state.automation.get_repo(&job.owner, &job.repo).await
+        && let Err(resp) = check_repo_access(&actor, repo.connected_by.as_deref())
+    {
+        return resp;
+    }
+    match state.automation.cancel_job(&id).await {
+        Ok(Some(job)) => (StatusCode::OK, Json(job)).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "JOB_NOT_FOUND", "Job not found."),
+        Err(msg) => map_automation_err(msg),
+    }
+}
+
+async fn automation_retry_job_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let actor = match authorize_automation(&state, &headers).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if let Some(job) = state.automation.get_job(&id).await
+        && let Some(repo) = state.automation.get_repo(&job.owner, &job.repo).await
+        && let Err(resp) = check_repo_access(&actor, repo.connected_by.as_deref())
+    {
+        return resp;
+    }
+    match state.automation.retry_job(state.github.clone(), &id).await {
+        Ok(Some(job)) => (StatusCode::ACCEPTED, Json(job)).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "JOB_NOT_FOUND", "Job not found."),
+        Err(msg) => map_automation_err(msg),
     }
 }

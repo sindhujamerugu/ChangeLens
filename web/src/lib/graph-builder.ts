@@ -1190,7 +1190,14 @@ export function generateExplorerInsights(
     });
   }
 
-  if (stats && stats.crate_root_count === 0) {
+  if (response.analysis_coverage?.analysis_status === "NoSupportedFiles") {
+    insights.push({
+      id: "no-supported-files",
+      tone: "amber",
+      title: "No supported source files analyzed",
+      description: `All ${response.analysis_coverage.total_changed_files} changed file(s) use unsupported languages or file types (${response.analysis_coverage.unsupported_file_count} excluded), so no dependency graph could be built.`,
+    });
+  } else if (stats && stats.crate_root_count === 0) {
     insights.push({
       id: "no-crate-roots",
       tone: "amber",

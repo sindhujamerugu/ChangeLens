@@ -66,7 +66,7 @@ export function EvidenceCoord({
       onClick={handleCopy}
       title={spanTitle}
       className={cn(
-        "group inline-flex max-w-full items-center gap-1.5 rounded-md border border-border-subtle bg-canvas/85 px-2 py-0.5 font-mono text-[11px] text-cyan-200 transition-colors hover:border-cyan-accent/45 hover:bg-canvas",
+        "group inline-flex max-w-full items-center gap-1.5 rounded-md border border-border-subtle bg-canvas/85 px-2 py-0.5 font-mono text-[11px] text-sky-800 transition-colors hover:border-cyan-accent/45 hover:bg-canvas",
         className,
       )}
     >

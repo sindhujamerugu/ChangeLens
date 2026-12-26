@@ -58,17 +58,69 @@ export function formatCompleteness(pct: number | null): string {
 export function riskLevelTone(level: RiskAssessmentDto["level"] | null): string {
   switch (level) {
     case "Low":
-      return "border-emerald-accent/30 bg-emerald-accent/10 text-emerald-300";
+      return "border-emerald-200 bg-emerald-50 text-emerald-700";
     case "Moderate":
-      return "border-amber-accent/30 bg-amber-accent/10 text-amber-200";
+      return "border-amber-200 bg-amber-50 text-amber-800";
     case "High":
-      return "border-rose-accent/35 bg-rose-accent/10 text-rose-200";
+      return "border-orange-200 bg-orange-50 text-orange-700";
     case "Critical":
-      return "border-rose-accent/55 bg-rose-accent/15 text-rose-100";
+      return "border-red-200 bg-red-50 text-red-700";
     case "Unknown":
     case null:
     default:
-      return "border-slate-accent/35 bg-slate-accent/15 text-ink-muted";
+      return "border-zinc-200 bg-zinc-100 text-zinc-600";
+  }
+}
+
+export function riskCategoryTone(
+  category: RiskAssessmentDto["risk_category"] | null | undefined,
+): string {
+  switch (category) {
+    case "LOW":
+      return "border-emerald-200 bg-emerald-50 text-emerald-700";
+    case "MEDIUM":
+      return "border-amber-200 bg-amber-50 text-amber-800";
+    case "HIGH":
+      return "border-orange-200 bg-orange-50 text-orange-700";
+    case "CRITICAL":
+      return "border-red-200 bg-red-50 text-red-700";
+    case "UNKNOWN":
+    case null:
+    case undefined:
+    default:
+      return "border-zinc-200 bg-zinc-100 text-zinc-600";
+  }
+}
+
+export function confidenceBandTone(
+  band: "NONE" | "LOW" | "MEDIUM" | "HIGH" | null | undefined,
+): string {
+  switch (band) {
+    case "HIGH":
+      return "border-emerald-200 bg-emerald-50 text-emerald-700";
+    case "MEDIUM":
+      return "border-sky-200 bg-sky-50 text-sky-700";
+    case "LOW":
+      return "border-amber-200 bg-amber-50 text-amber-800";
+    case "NONE":
+    case null:
+    case undefined:
+    default:
+      return "border-zinc-200 bg-zinc-100 text-zinc-600";
+  }
+}
+
+export function driverDirectionTone(
+  direction: "INCREASES" | "DECREASES" | "UNCERTAIN",
+): string {
+  switch (direction) {
+    case "INCREASES":
+      return "border-red-200 bg-red-50 text-red-700";
+    case "DECREASES":
+      return "border-emerald-200 bg-emerald-50 text-emerald-700";
+    case "UNCERTAIN":
+    default:
+      return "border-amber-200 bg-amber-50 text-amber-800";
   }
 }
 
@@ -126,4 +178,22 @@ export function dedupeCaveats(
     }
   }
   return result;
+}
+
+/**
+ * Format deduplicated, sorted unsupported file extensions for summary cards
+ * (e.g. ".md" or ".css, .py", or "(no extension)" when blank).
+ */
+export function formatUnsupportedExtensions(
+  coverage?: { unsupported_files: { extension: string }[] } | null,
+): string {
+  if (!coverage || coverage.unsupported_files.length === 0) return "";
+  const exts = Array.from(
+    new Set(
+      coverage.unsupported_files.map((u) =>
+        u.extension ? `.${u.extension}` : "(no extension)",
+      ),
+    ),
+  ).sort();
+  return exts.join(", ");
 }

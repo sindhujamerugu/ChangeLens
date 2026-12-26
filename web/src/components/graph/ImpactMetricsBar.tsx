@@ -34,10 +34,11 @@ export function ImpactMetricsBar({
         totalChangedFunctions !== changedCount
           ? `${totalChangedFunctions.toLocaleString()} detected · ${changedCount.toLocaleString()} matched`
           : "Matched in target snapshot",
-      accent: "from-cyan-accent/15 to-transparent border-cyan-accent/30 hover:border-cyan-accent/55",
-      iconWrap: "border-cyan-accent/35 bg-cyan-accent/15 text-cyan-200",
-      valueClass: "text-cyan-200",
-      dot: "bg-cyan-accent",
+      accent:
+        "from-cyan-50/90 via-white to-white border-cyan-200/90 hover:border-cyan-400",
+      iconWrap: "border-cyan-200 bg-cyan-100/70 text-cyan-800",
+      valueClass: "text-cyan-900",
+      dot: "bg-cyan-600",
       Icon: GitCommitHorizontal,
       onClick: onSelectChanged,
     },
@@ -46,10 +47,11 @@ export function ImpactMetricsBar({
       label: "Direct Impact",
       value: directCount,
       sub: "1 hop · resolved callers",
-      accent: "from-orange-accent/15 to-transparent border-orange-accent/30 hover:border-orange-accent/55",
-      iconWrap: "border-orange-accent/35 bg-orange-accent/15 text-orange-200",
-      valueClass: "text-orange-200",
-      dot: "bg-orange-accent",
+      accent:
+        "from-orange-50/90 via-white to-white border-orange-200/90 hover:border-orange-400",
+      iconWrap: "border-orange-200 bg-orange-100/70 text-orange-800",
+      valueClass: "text-orange-900",
+      dot: "bg-orange-500",
       Icon: Zap,
     },
     {
@@ -57,10 +59,11 @@ export function ImpactMetricsBar({
       label: "Indirect Impact",
       value: indirectCount,
       sub: "2+ hops · transitive callers",
-      accent: "from-violet-accent/15 to-transparent border-violet-accent/30 hover:border-violet-accent/55",
-      iconWrap: "border-violet-accent/35 bg-violet-accent/15 text-violet-200",
-      valueClass: "text-violet-200",
-      dot: "bg-violet-accent",
+      accent:
+        "from-indigo-50/90 via-white to-white border-indigo-200/90 hover:border-indigo-400",
+      iconWrap: "border-indigo-200 bg-indigo-100/70 text-indigo-800",
+      valueClass: "text-indigo-900",
+      dot: "bg-indigo-600",
       Icon: GitBranch,
     },
     {
@@ -73,14 +76,14 @@ export function ImpactMetricsBar({
           : "None reported in target snapshot",
       accent:
         unresolvedCount > 0
-          ? "from-amber-accent/12 to-transparent border-amber-accent/35 hover:border-amber-accent/65"
-          : "from-slate-accent/10 to-transparent border-border-subtle hover:border-border-strong",
+          ? "from-amber-50/90 via-white to-white border-amber-200/90 hover:border-amber-400"
+          : "from-slate-50 via-white to-white border-border-subtle hover:border-border-strong",
       iconWrap:
         unresolvedCount > 0
-          ? "border-amber-accent/40 bg-amber-accent/12 text-amber-300"
-          : "border-border-subtle bg-surface text-ink-muted",
-      valueClass: unresolvedCount > 0 ? "text-amber-200" : "text-ink-secondary",
-      dot: unresolvedCount > 0 ? "bg-amber-accent" : "bg-slate-accent",
+          ? "border-amber-200 bg-amber-100/70 text-amber-800"
+          : "border-border-subtle bg-white text-ink-muted",
+      valueClass: unresolvedCount > 0 ? "text-amber-900" : "text-ink-secondary",
+      dot: unresolvedCount > 0 ? "bg-amber-500" : "bg-slate-400",
       Icon: AlertTriangle,
       onClick: onSelectUnresolved,
     },

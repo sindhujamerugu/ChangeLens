@@ -1,4 +1,4 @@
-// Exact TypeScript mirrors of the committed Rust API DTOs in src/api.rs (commit 11b1729).
+// TypeScript mirrors of the Rust API DTOs in src/api.rs.
 
 export interface HealthResponse {
   status: string;
@@ -135,6 +135,93 @@ export interface RepoDiscoveryResponse {
   warnings: string[];
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5 — GitHub Automation & Background Job Types
+// ---------------------------------------------------------------------------
+
+export type JobStatusDto =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface JobResultSummaryDto {
+  risk_v1_score: number | null;
+  risk_v1_level: string;
+  risk_v2_score: number | null;
+  risk_v2_category: string;
+  guardrail_applied: string | null;
+  confidence_pct: number | null;
+  confidence_band: string;
+  changed_files: number;
+  changed_functions: number;
+  direct_impacted: number;
+  indirect_impacted: number;
+  resolved_call_sites: number;
+  internal_unresolved_call_sites: number;
+  unsupported_call_sites: number;
+  external_call_sites: number;
+  unsupported_files: number;
+  syntax_error_files: number;
+  summary_explanation: string;
+}
+
+export interface AnalysisJobDto {
+  id: string;
+  repo_key: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  event_type: string;
+  pr_number: number | null;
+  base_sha: string;
+  target_sha: string;
+  delivery_id: string | null;
+  status: JobStatusDto;
+  attempts: number;
+  max_attempts: number;
+  created_at_secs: number;
+  started_at_secs: number | null;
+  finished_at_secs: number | null;
+  error: string | null;
+  result_summary: JobResultSummaryDto | null;
+}
+
+export interface MonitoredRepoDto {
+  owner: string;
+  repo: string;
+  full_name: string;
+  repo_key: string;
+  html_url: string;
+  enabled: boolean;
+  monitored_branches: string[];
+  connected_by: string | null;
+  connected_at_secs: number;
+  last_event_at_secs: number | null;
+  last_delivery_id: string | null;
+  last_analyzed_sha: string | null;
+  last_job_status: JobStatusDto | null;
+  last_job_id: string | null;
+  last_risk_score: number | null;
+  last_risk_category: string | null;
+  last_confidence_pct: number | null;
+  last_confidence_band: string | null;
+  last_error: string | null;
+}
+
+export interface AutomationStatusDto {
+  webhook_configured: boolean;
+  monitored_repo_count: number;
+  enabled_repo_count: number;
+  pending_jobs: number;
+  running_jobs: number;
+  completed_jobs: number;
+  failed_jobs: number;
+  cancelled_jobs: number;
+  tracked_deliveries: number;
+}
+
 export interface AnalyzeApiRequest {
   repo_path: string;
   base_ref: string;
@@ -203,6 +290,13 @@ export interface LanguageFileCountDto {
   unsupported_count: number;
 }
 
+export interface AnalysisDiagnosticDto {
+  file: string;
+  stage: string;
+  category: string;
+  message: string;
+}
+
 export interface AnalysisCoverageDto {
   analysis_status: AnalysisStatus;
   supported_languages: string[];
@@ -211,6 +305,7 @@ export interface AnalysisCoverageDto {
   unsupported_file_count: number;
   language_counts: LanguageFileCountDto[];
   unsupported_files: UnsupportedChangedFileDto[];
+  diagnostics?: AnalysisDiagnosticDto[];
 }
 
 export interface MetadataDto {
@@ -244,12 +339,24 @@ export interface ChangedFunctionDto {
   change_kind: "Added" | "Modified" | "Deleted";
 }
 
+export interface ResolutionMetricsDto {
+  total_call_sites: number;
+  resolved_call_sites: number;
+  ambiguous_call_sites: number;
+  unsupported_call_sites: number;
+  unresolved_call_sites: number;
+  external_call_sites?: number;
+  internal_unresolved_call_sites?: number;
+  resolution_ratio_pct: number | null;
+}
+
 export interface GraphStatsDto {
   crate_root_count: number;
   node_count: number;
   edge_count: number;
   unresolved_call_count: number;
   skipped_change_count: number;
+  resolution_metrics?: ResolutionMetricsDto;
 }
 
 export interface SymbolIdDto {
@@ -334,6 +441,47 @@ export interface ModuleDiagnosticDto {
   status: string;
 }
 
+export interface AnalysisConfidenceDto {
+  score_pct: number;
+  band: "NONE" | "LOW" | "MEDIUM" | "HIGH";
+  language_coverage_pct: number;
+  factor_availability_pct: number;
+  resolution_ratio_pct: number | null;
+  match_completeness_pct: number | null;
+  reasons: string[];
+  disclaimer: string;
+}
+
+export interface RiskDimensionScoreDto {
+  kind:
+    | "DependencyImpact"
+    | "ChangeComplexity"
+    | "TestProtection"
+    | "ResolutionQuality"
+    | string;
+  status: "Available" | "Partial" | "Unavailable";
+  base_weight: number;
+  normalized_score: number | null;
+  weighted_contribution: number | null;
+  explanation: string;
+}
+
+export interface RiskDriverDto {
+  dimension: string;
+  direction: "INCREASES" | "DECREASES" | "UNCERTAIN";
+  contribution_pts: number | null;
+  explanation: string;
+}
+
+export interface HistoricalValidationDto {
+  feasible: boolean;
+  commits_inspected: number;
+  fix_keyword_commits: number;
+  revert_commits: number;
+  truncated: boolean;
+  summary: string;
+}
+
 export interface RiskAssessmentDto {
   disclaimer: string;
   score: number | null;
@@ -342,6 +490,15 @@ export interface RiskAssessmentDto {
   factors: RiskFactorDto[];
   summary_facts: RiskSummaryFactsDto;
   caveats: string[];
+  risk_category?: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | "UNKNOWN" | null;
+  intelligence_score?: number | null;
+  guardrail_applied?: string | null;
+  confidence?: AnalysisConfidenceDto | null;
+  dimensions?: RiskDimensionScoreDto[];
+  drivers?: RiskDriverDto[];
+  summary_explanation?: string | null;
+  limitations?: string[];
+  historical_validation?: HistoricalValidationDto | null;
 }
 
 export interface RiskFactorDto {

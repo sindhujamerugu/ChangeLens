@@ -40,8 +40,8 @@ export function EvidencePage() {
         badge: m.match_status,
         badgeTone:
           m.match_status === "Confirmed"
-            ? "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-300"
-            : "border-amber-accent/35 bg-amber-accent/10 text-amber-200",
+            ? "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-700"
+            : "border-amber-accent/35 bg-amber-accent/10 text-amber-800",
         evidence: { kind: "matched", item: m },
       });
     }
@@ -52,7 +52,7 @@ export function EvidencePage() {
         label: imp.symbol.display,
         subtitle: `${imp.symbol.file}:${imp.start_line}-${imp.end_line}`,
         badge: "Direct (1)",
-        badgeTone: "border-cyan-accent/35 bg-cyan-accent/10 text-cyan-200",
+        badgeTone: "border-cyan-accent/35 bg-cyan-accent/10 text-sky-800",
         evidence: { kind: "impacted", item: imp, relationship: "direct" },
       });
     }
@@ -63,7 +63,7 @@ export function EvidencePage() {
         label: imp.symbol.display,
         subtitle: `${imp.symbol.file}:${imp.start_line}-${imp.end_line}`,
         badge: `Indirect (${imp.hop_distance})`,
-        badgeTone: "border-blue-accent/35 bg-blue-accent/10 text-blue-200",
+        badgeTone: "border-blue-accent/35 bg-blue-accent/10 text-blue-800",
         evidence: { kind: "impacted", item: imp, relationship: "indirect" },
       });
     }
@@ -78,7 +78,7 @@ export function EvidencePage() {
         label: `${u.caller.fn_name} → ${target}`,
         subtitle: `${u.call_site.file}:${u.call_site.start_line}:${u.call_site.start_col}`,
         badge: u.reason,
-        badgeTone: "border-amber-accent/35 bg-amber-accent/10 text-amber-200",
+        badgeTone: "border-amber-accent/35 bg-amber-accent/10 text-amber-800",
         evidence: { kind: "unresolved", item: u },
       });
     });
@@ -115,9 +115,11 @@ export function EvidencePage() {
   if (!activeResult) {
     return (
       <div className="surface-card flex flex-col items-start gap-4 rounded-2xl p-8">
-        <Info className="h-7 w-7 text-emerald-accent" />
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50 to-teal-50 text-emerald-700">
+          <Info className="h-6 w-6" />
+        </div>
         <div className="max-w-xl space-y-1.5">
-          <h2 className="text-xl font-semibold text-ink">
+          <h2 className="text-xl font-bold text-ink">
             Code Evidence Explorer
           </h2>
           <p className="text-sm leading-relaxed text-ink-muted">
@@ -142,14 +144,24 @@ export function EvidencePage() {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h2 className="text-lg font-semibold text-ink sm:text-xl">
-          Code Evidence Explorer
-        </h2>
-        <p className="mt-1 text-sm text-ink-muted">
-          Select any item to inspect its full SymbolId identity, exact
-          file:line:col span, caller-to-callee path, and candidate symbols.
-        </p>
+      <div className="hero-brand-card rounded-2xl p-6">
+        <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-white/90">
+              Source Evidence
+            </span>
+            <h2 className="pt-1 text-xl font-bold tracking-tight text-white sm:text-2xl">
+              Code Evidence Explorer
+            </h2>
+            <p className="text-sm text-indigo-100/90">
+              Select any item to inspect its full SymbolId identity, exact
+              file:line:col span, caller-to-callee path, and candidate symbols.
+            </p>
+          </div>
+          <span className="rounded-xl border border-white/20 bg-white/10 px-3 py-1.5 font-mono text-xs font-semibold text-white">
+            {filtered.length.toLocaleString()} item(s)
+          </span>
+        </div>
       </div>
 
       <div className="grid gap-5 lg:grid-cols-12">
@@ -187,10 +199,10 @@ export function EvidencePage() {
                   setPage(0);
                 }}
                 className={cn(
-                  "rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors",
+                  "rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-all",
                   category === id
-                    ? "border-violet-accent/50 bg-violet-accent/15 text-ink"
-                    : "border-border-subtle bg-canvas/55 text-ink-muted hover:text-ink",
+                    ? "border-indigo-500 bg-gradient-to-r from-indigo-700 to-violet-600 text-white shadow-xs"
+                    : "border-border-subtle bg-white text-ink-muted hover:border-indigo-200 hover:text-indigo-900",
                 )}
               >
                 {label}
@@ -212,10 +224,10 @@ export function EvidencePage() {
                       type="button"
                       onClick={() => setSelectedKey(entry.key)}
                       className={cn(
-                        "w-full rounded-xl border p-3 text-left transition-colors",
+                        "w-full rounded-xl border p-3 text-left transition-all",
                         selected
-                          ? "border-cyan-accent/50 bg-cyan-accent/10"
-                          : "border-border-subtle bg-canvas/55 hover:border-border-strong",
+                          ? "border-indigo-400 bg-gradient-to-r from-indigo-50 to-violet-50/70 shadow-xs"
+                          : "border-border-subtle bg-white hover:border-indigo-200 hover:bg-indigo-50/30",
                       )}
                     >
                       <div className="flex items-start justify-between gap-2">

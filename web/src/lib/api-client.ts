@@ -1,12 +1,15 @@
 import type {
+  AnalysisJobDto,
   AnalyzeApiRequest,
   AnalyzeApiResponse,
+  AutomationStatusDto,
   ErrorResponse,
   GitHubAnalyzeRequest,
   GitHubRepoDiscoveryResponse,
   GitHubRepoListResponse,
   GitHubStatusResponse,
   HealthResponse,
+  MonitoredRepoDto,
   RepoDiscoverRequest,
   RepoDiscoveryResponse,
 } from "@/types/api";
@@ -212,12 +215,38 @@ export async function analyzeGitHubRepo(
   });
 }
 
-function isGitHubUrl(raw: string): boolean {
+export function isGitHubUrl(raw: string): boolean {
   const lower = raw.trim().toLowerCase();
   return (
     lower.startsWith("https://github.com/") ||
     lower.startsWith("http://github.com/")
   );
+}
+
+/** Parse a GitHub repository URL into `{ owner, repo }` if strictly valid. */
+export function parseGitHubRepoUrl(
+  raw: string,
+): { owner: string; repo: string; html_url: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith("https://github.com/")) {
+    return null;
+  }
+  const rest = trimmed.slice("https://github.com/".length).replace(/\/+$/, "");
+  if (rest.includes("?") || rest.includes("#") || rest.includes("@")) {
+    return null;
+  }
+  const parts = rest.split("/");
+  if (parts.length !== 2) return null;
+  const owner = parts[0];
+  const repo = parts[1].replace(/\.git$/i, "");
+  if (!owner || !repo || owner === "." || owner === ".." || repo === "." || repo === "..") {
+    return null;
+  }
+  return {
+    owner,
+    repo,
+    html_url: `https://github.com/${owner}/${repo}`,
+  };
 }
 
 export async function discoverRepository(
@@ -276,4 +305,100 @@ export async function analyzeRepository(
     body: JSON.stringify(payload),
     signal,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5 — GitHub Automation & Background Job API Client
+// ---------------------------------------------------------------------------
+
+export async function getAutomationStatus(
+  signal?: AbortSignal,
+): Promise<AutomationStatusDto> {
+  return requestJson<AutomationStatusDto>("/api/automation/status", { signal });
+}
+
+export async function listMonitoredRepos(
+  signal?: AbortSignal,
+): Promise<{ repositories: MonitoredRepoDto[] }> {
+  return requestJson<{ repositories: MonitoredRepoDto[] }>(
+    "/api/automation/repos",
+    { signal },
+  );
+}
+
+export async function connectMonitoredRepo(payload: {
+  repo_url?: string;
+  owner?: string;
+  repo?: string;
+  enabled?: boolean;
+  monitored_branches?: string[];
+}): Promise<MonitoredRepoDto> {
+  return requestJson<MonitoredRepoDto>("/api/automation/repos", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateMonitoredRepo(
+  owner: string,
+  repo: string,
+  payload: { enabled?: boolean; monitored_branches?: string[] },
+): Promise<MonitoredRepoDto> {
+  return requestJson<MonitoredRepoDto>(
+    `/api/automation/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function disconnectMonitoredRepo(
+  owner: string,
+  repo: string,
+): Promise<{ disconnected: boolean }> {
+  return requestJson<{ disconnected: boolean }>(
+    `/api/automation/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function triggerManualAutomationAnalyze(
+  owner: string,
+  repo: string,
+): Promise<{ status: string; job: AnalysisJobDto }> {
+  return requestJson<{ status: string; job: AnalysisJobDto }>(
+    `/api/automation/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/analyze`,
+    { method: "POST" },
+  );
+}
+
+export async function listAutomationJobs(
+  params?: { repo?: string; status?: string },
+  signal?: AbortSignal,
+): Promise<{ jobs: AnalysisJobDto[] }> {
+  const qs = new URLSearchParams();
+  if (params?.repo) qs.set("repo", params.repo);
+  if (params?.status) qs.set("status", params.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<{ jobs: AnalysisJobDto[] }>(
+    `/api/automation/jobs${suffix}`,
+    { signal },
+  );
+}
+
+export async function cancelAutomationJob(id: string): Promise<AnalysisJobDto> {
+  return requestJson<AnalysisJobDto>(
+    `/api/automation/jobs/${encodeURIComponent(id)}/cancel`,
+    { method: "POST" },
+  );
+}
+
+export async function retryAutomationJob(id: string): Promise<AnalysisJobDto> {
+  return requestJson<AnalysisJobDto>(
+    `/api/automation/jobs/${encodeURIComponent(id)}/retry`,
+    { method: "POST" },
+  );
 }

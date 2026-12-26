@@ -260,7 +260,7 @@ function ExplorerCanvas() {
   if (!activeResult) {
     return (
       <div className="surface-card flex flex-col items-start gap-4 rounded-2xl p-8">
-        <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-cyan-accent/35 bg-cyan-accent/10 text-cyan-200">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-cyan-accent/35 bg-cyan-accent/10 text-sky-800">
           <Network className="h-5 w-5" />
         </div>
         <div className="max-w-xl space-y-1.5">
@@ -489,45 +489,47 @@ function ExplorerCanvas() {
 
   return (
     <div className="space-y-4">
-      {/* Compact Header */}
-      <header className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
-        <div className="space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-xl font-bold tracking-tight text-ink">
-              Dependency Explorer
-            </h2>
-            <span className="rounded-full border border-cyan-accent/30 bg-cyan-accent/10 px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-cyan-200">
-              {viewMode === "full" && built.usesFullResolvedEdges
-                ? `${built.components.length} components · ${built.resolvedEdgeCount} edges`
-                : "Verified impact subgraph"}
-            </span>
+      {/* Compact Brand Header */}
+      <header className="hero-brand-card rounded-2xl px-5 py-4">
+        <div className="relative z-10 flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-xl font-bold tracking-tight text-white">
+                Dependency Explorer
+              </h2>
+              <span className="rounded-full border border-white/25 bg-white/12 px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-cyan-100">
+                {viewMode === "full" && built.usesFullResolvedEdges
+                  ? `${built.components.length} components · ${built.resolvedEdgeCount} edges`
+                  : "Verified impact subgraph"}
+              </span>
+            </div>
+            <p className="font-mono text-[11px] text-indigo-100/90">
+              {activeResult.metadata.repo_path}{" "}
+              <span className="text-white/40">·</span>{" "}
+              <span className="text-cyan-200">
+                {activeResult.metadata.base_ref}
+              </span>{" "}
+              →{" "}
+              <span className="text-violet-200">
+                {activeResult.metadata.target_ref}
+              </span>
+            </p>
           </div>
-          <p className="font-mono text-[11px] text-ink-muted">
-            {activeResult.metadata.repo_path}{" "}
-            <span className="text-ink-subtle">·</span>{" "}
-            <span className="text-cyan-300">
-              {activeResult.metadata.base_ref}
-            </span>{" "}
-            →{" "}
-            <span className="text-violet-300">
-              {activeResult.metadata.target_ref}
-            </span>
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Link
-            to="/risk"
-            className="inline-flex items-center rounded-xl border border-border-subtle bg-surface/80 px-3 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-border-strong hover:text-ink"
-          >
-            Risk Report
-          </Link>
-          <Link
-            to="/results"
-            className="inline-flex items-center rounded-xl border border-border-strong bg-surface-elevated/80 px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-cyan-accent/45"
-          >
-            Back to Results
-          </Link>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to="/risk"
+              className="inline-flex items-center rounded-xl border border-white/25 bg-white/12 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-xs transition-colors hover:bg-white/20"
+            >
+              Risk Report
+            </Link>
+            <Link
+              to="/results"
+              className="inline-flex items-center rounded-xl bg-white px-3 py-1.5 text-xs font-semibold text-indigo-900 shadow-xs transition-transform hover:-translate-y-0.5"
+            >
+              Back to Results
+            </Link>
+          </div>
         </div>
       </header>
 
@@ -569,20 +571,25 @@ function ExplorerCanvas() {
                   aria-selected={active}
                   onClick={() => switchMode(id)}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all",
+                    "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all",
                     active
                       ? id === "unresolved"
-                        ? "bg-amber-accent/20 text-amber-100"
+                        ? "bg-amber-500 text-white shadow-xs"
                         : id === "isolated"
-                          ? "bg-cyan-accent/18 text-cyan-100"
-                          : "bg-surface-elevated text-ink ring-1 ring-white/12"
-                      : "text-ink-muted hover:text-ink-secondary",
+                          ? "bg-gradient-to-r from-teal-600 to-cyan-600 text-white shadow-xs"
+                          : "bg-gradient-to-r from-indigo-700 to-violet-600 text-white shadow-xs"
+                      : "text-ink-muted hover:bg-indigo-50/70 hover:text-indigo-900",
                   )}
                 >
                   <Icon className="h-3.5 w-3.5" />
                   <span>{label}</span>
                   {badge && (
-                    <span className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px]">
+                    <span
+                      className={cn(
+                        "rounded px-1.5 py-0.5 font-mono text-[10px]",
+                        active ? "bg-white/20 text-white" : "bg-canvas text-ink-muted",
+                      )}
+                    >
                       {badge}
                     </span>
                   )}
@@ -618,7 +625,7 @@ function ExplorerCanvas() {
                 className={cn(
                   "rounded-lg border p-1.5 transition-colors",
                   leftOpen
-                    ? "border-cyan-accent/45 bg-cyan-accent/12 text-cyan-200"
+                    ? "border-cyan-accent/45 bg-cyan-accent/12 text-sky-800"
                     : "border-border-subtle bg-canvas/80 text-ink-muted hover:text-ink",
                 )}
               >
@@ -660,7 +667,7 @@ function ExplorerCanvas() {
                   disabled={built.components.length === 0}
                   title="Fit selected component"
                   aria-label="Fit selected component"
-                  className="border-l border-border-subtle p-1.5 text-ink-muted transition-colors hover:bg-surface-elevated hover:text-cyan-200 disabled:opacity-40"
+                  className="border-l border-border-subtle p-1.5 text-ink-muted transition-colors hover:bg-surface-elevated hover:text-sky-800 disabled:opacity-40"
                 >
                   <Target className="h-3.5 w-3.5" />
                 </button>
@@ -670,7 +677,7 @@ function ExplorerCanvas() {
                   disabled={!selectedNodeId}
                   title="Focus selected node"
                   aria-label="Focus selected node"
-                  className="border-l border-border-subtle p-1.5 text-ink-muted transition-colors hover:bg-surface-elevated hover:text-cyan-200 disabled:opacity-40"
+                  className="border-l border-border-subtle p-1.5 text-ink-muted transition-colors hover:bg-surface-elevated hover:text-sky-800 disabled:opacity-40"
                 >
                   <Crosshair className="h-3.5 w-3.5" />
                 </button>
@@ -696,7 +703,7 @@ function ExplorerCanvas() {
                   className={cn(
                     "p-1.5 transition-colors",
                     showMinimap
-                      ? "bg-surface-elevated text-cyan-200"
+                      ? "bg-surface-elevated text-sky-800"
                       : "text-ink-muted hover:text-ink",
                   )}
                 >
@@ -711,7 +718,7 @@ function ExplorerCanvas() {
                   className={cn(
                     "border-l border-border-subtle p-1.5 transition-colors",
                     showEdgeLabels
-                      ? "bg-surface-elevated text-cyan-200"
+                      ? "bg-surface-elevated text-sky-800"
                       : "text-ink-muted hover:text-ink",
                   )}
                 >
@@ -727,7 +734,7 @@ function ExplorerCanvas() {
                     className={cn(
                       "border-l border-border-subtle p-1.5 transition-colors",
                       showFileGroups
-                        ? "bg-surface-elevated text-cyan-200"
+                        ? "bg-surface-elevated text-sky-800"
                         : "text-ink-muted hover:text-ink",
                     )}
                   >
@@ -761,7 +768,7 @@ function ExplorerCanvas() {
                 className={cn(
                   "rounded-lg border p-1.5 transition-colors",
                   rightOpen
-                    ? "border-cyan-accent/45 bg-cyan-accent/12 text-cyan-200"
+                    ? "border-cyan-accent/45 bg-cyan-accent/12 text-sky-800"
                     : "border-border-subtle bg-canvas/80 text-ink-muted hover:text-ink",
                 )}
               >
@@ -781,19 +788,19 @@ function ExplorerCanvas() {
                     "Changed",
                     showChanged,
                     () => setShowChanged((v) => !v),
-                    "border-cyan-accent/50 bg-cyan-accent/12 text-cyan-100",
+                    "border-cyan-accent/50 bg-cyan-accent/12 text-sky-900",
                   ],
                   [
                     "Direct",
                     showDirect,
                     () => setShowDirect((v) => !v),
-                    "border-orange-accent/50 bg-orange-accent/12 text-orange-100",
+                    "border-orange-accent/50 bg-orange-accent/12 text-orange-900",
                   ],
                   [
                     "Indirect",
                     showIndirect,
                     () => setShowIndirect((v) => !v),
-                    "border-violet-accent/50 bg-violet-accent/15 text-violet-100",
+                    "border-violet-accent/50 bg-violet-accent/15 text-indigo-900",
                   ],
                   ...(viewMode === "full"
                     ? ([
@@ -801,7 +808,7 @@ function ExplorerCanvas() {
                           "Tests",
                           showTests,
                           () => setShowTests((v) => !v),
-                          "border-blue-accent/45 bg-blue-accent/12 text-blue-100",
+                          "border-blue-accent/45 bg-blue-accent/12 text-blue-900",
                         ],
                         [
                           "Unchanged",
@@ -815,7 +822,7 @@ function ExplorerCanvas() {
                     "Unresolved overlay",
                     showUnresolvedOverlay,
                     () => setShowUnresolvedOverlay((v) => !v),
-                    "border-amber-accent/50 bg-amber-accent/12 text-amber-100",
+                    "border-amber-accent/50 bg-amber-accent/12 text-amber-900",
                   ],
                 ] as [string, boolean, () => void, string][]
               ).map(([label, active, toggle, activeClass]) => (
@@ -843,7 +850,7 @@ function ExplorerCanvas() {
                   className={cn(
                     "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
                     hideIsolated
-                      ? "border-emerald-accent/40 bg-emerald-accent/12 text-emerald-100"
+                      ? "border-emerald-accent/40 bg-emerald-accent/12 text-emerald-900"
                       : "border-border-subtle bg-canvas/50 text-ink-muted hover:text-ink",
                   )}
                 >
@@ -875,13 +882,13 @@ function ExplorerCanvas() {
         {isGraphMode &&
           built.truncatedResolvedEdgeCount &&
           built.truncatedResolvedEdgeCount > 0 && (
-            <p className="text-[11px] text-cyan-200/90">
+            <p className="text-[11px] text-sky-800/90">
               Showing first {MAX_FULL_GRAPH_EDGES} verified resolved edges (
               {built.truncatedResolvedEdgeCount.toLocaleString()} more omitted).
             </p>
           )}
         {isGraphMode && built.truncatedUnresolvedCount > 0 && (
-          <p className="text-[11px] text-amber-200/90">
+          <p className="text-[11px] text-amber-800/90">
             Overlay capped at {MAX_UNRESOLVED_GRAPH_NODES} unresolved nodes.
             Switch to <strong>Unresolved Calls</strong> to browse all{" "}
             {graph_stats.unresolved_call_count.toLocaleString()}.
@@ -955,7 +962,7 @@ function ExplorerCanvas() {
 
             {showZeroPathsEmpty ? (
               <div className="cl-graph-surface flex min-h-[560px] flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
-                <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-accent/35 bg-amber-accent/10 text-amber-200">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-accent/35 bg-amber-accent/10 text-amber-800">
                   <GitBranch className="h-5 w-5" />
                 </div>
                 <div className="max-w-lg space-y-2">
@@ -966,7 +973,7 @@ function ExplorerCanvas() {
                     {isolatedEntries.length > 0 ? (
                       <>
                         All{" "}
-                        <strong className="text-cyan-200">
+                        <strong className="text-sky-800">
                           {isolatedEntries.length} matched changed{" "}
                           {isolatedEntries.length === 1
                             ? "function"
@@ -1017,7 +1024,7 @@ function ExplorerCanvas() {
                       <button
                         type="button"
                         onClick={() => switchMode("full")}
-                        className="rounded-xl border border-violet-accent/50 bg-violet-accent/15 px-3.5 py-2 text-xs font-medium text-violet-100 hover:bg-violet-accent/25"
+                        className="rounded-xl border border-violet-accent/50 bg-violet-accent/15 px-3.5 py-2 text-xs font-medium text-indigo-900 hover:bg-violet-accent/25"
                       >
                         Open Full Dependency ({activeResult.resolved_edges.length} edges)
                       </button>
@@ -1026,7 +1033,7 @@ function ExplorerCanvas() {
                     <button
                       type="button"
                       onClick={() => switchMode("isolated")}
-                      className="rounded-xl border border-cyan-accent/45 bg-cyan-accent/15 px-3.5 py-2 text-xs font-medium text-cyan-100 hover:bg-cyan-accent/25"
+                      className="rounded-xl border border-cyan-accent/45 bg-cyan-accent/15 px-3.5 py-2 text-xs font-medium text-sky-900 hover:bg-cyan-accent/25"
                     >
                       Inspect {isolatedEntries.length} Isolated Functions
                     </button>
@@ -1035,7 +1042,7 @@ function ExplorerCanvas() {
                     <button
                       type="button"
                       onClick={() => switchMode("unresolved")}
-                      className="rounded-xl border border-amber-accent/45 bg-amber-accent/15 px-3.5 py-2 text-xs font-medium text-amber-100 hover:bg-amber-accent/25"
+                      className="rounded-xl border border-amber-accent/45 bg-amber-accent/15 px-3.5 py-2 text-xs font-medium text-amber-900 hover:bg-amber-accent/25"
                     >
                       Browse {graph_stats.unresolved_call_count.toLocaleString()} Unresolved
                     </button>

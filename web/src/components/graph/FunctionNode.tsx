@@ -16,113 +16,112 @@ import { cn } from "@/lib/utils";
 const CATEGORY_CONFIG = {
   changed: {
     container:
-      "border-cyan-accent/60 bg-[#0d1822]/95 hover:border-cyan-accent",
-    bar: "bg-cyan-accent",
-    badge: "border-cyan-accent/35 bg-cyan-accent/12 text-cyan-200",
-    dot: "bg-cyan-accent",
-    text: "text-cyan-200",
+      "border-teal-300 bg-gradient-to-br from-teal-50/95 to-white hover:border-teal-500 hover:shadow-md shadow-xs",
+    bar: "bg-teal-600",
+    badge: "border-teal-200 bg-white text-teal-800",
+    dot: "bg-teal-600",
+    text: "text-teal-700",
     selectedClass: "cl-node-selected-changed",
-    handle: "!bg-cyan-accent",
+    handle: "!bg-teal-600",
     Icon: GitCommitHorizontal,
   },
   isolated: {
     container:
-      "border-dashed border-cyan-accent/45 bg-[#0d151e]/95 hover:border-cyan-accent/80",
-    bar: "bg-cyan-accent/65",
-    badge: "border-cyan-accent/30 bg-cyan-accent/10 text-cyan-200",
-    dot: "bg-cyan-accent/75",
-    text: "text-cyan-300",
+      "border-dashed border-cyan-300 bg-gradient-to-br from-cyan-50/60 to-white hover:border-cyan-500 hover:shadow-md shadow-xs",
+    bar: "bg-cyan-500",
+    badge: "border-cyan-200 bg-cyan-50 text-cyan-800",
+    dot: "bg-cyan-500",
+    text: "text-cyan-700",
     selectedClass: "cl-node-selected-changed",
-    handle: "!bg-cyan-accent",
+    handle: "!bg-cyan-500",
     Icon: Unlink,
   },
   direct: {
     container:
-      "border-orange-accent/65 bg-[#1e130c]/95 hover:border-orange-accent",
-    bar: "bg-orange-accent",
-    badge: "border-orange-accent/40 bg-orange-accent/12 text-orange-200",
-    dot: "bg-orange-accent",
-    text: "text-orange-200",
+      "border-orange-300 bg-gradient-to-br from-orange-50/95 to-white hover:border-orange-500 hover:shadow-md shadow-xs",
+    bar: "bg-orange-500",
+    badge: "border-orange-200 bg-white text-orange-800",
+    dot: "bg-orange-500",
+    text: "text-orange-700",
     selectedClass: "cl-node-selected-direct",
-    handle: "!bg-orange-accent",
+    handle: "!bg-orange-500",
     Icon: Zap,
   },
   indirect: {
     container:
-      "border-violet-accent/65 bg-[#161024]/95 hover:border-violet-accent",
-    bar: "bg-violet-accent",
-    badge: "border-violet-accent/40 bg-violet-accent/15 text-violet-200",
-    dot: "bg-violet-accent",
-    text: "text-violet-200",
+      "border-indigo-300 bg-gradient-to-br from-indigo-50/95 to-white hover:border-violet-500 hover:shadow-md shadow-xs",
+    bar: "bg-indigo-600",
+    badge: "border-indigo-200 bg-white text-indigo-800",
+    dot: "bg-indigo-600",
+    text: "text-indigo-700",
     selectedClass: "cl-node-selected-indirect",
-    handle: "!bg-violet-accent",
+    handle: "!bg-indigo-600",
     Icon: GitBranch,
   },
   entry: {
     container:
-      "border-emerald-accent/60 bg-[#0d1c17]/95 hover:border-emerald-accent",
-    bar: "bg-emerald-accent",
-    badge: "border-emerald-accent/35 bg-emerald-accent/12 text-emerald-200",
-    dot: "bg-emerald-accent",
-    text: "text-emerald-200",
+      "border-emerald-300 bg-emerald-50/95 hover:border-emerald-500 shadow-xs",
+    bar: "bg-emerald-600",
+    badge: "border-emerald-200 bg-white text-emerald-800",
+    dot: "bg-emerald-600",
+    text: "text-emerald-700",
     selectedClass: "cl-node-selected-changed",
-    handle: "!bg-emerald-accent",
+    handle: "!bg-emerald-600",
     Icon: Terminal,
   },
   test: {
     container:
-      "border-dashed border-blue-accent/45 bg-[#0e1422]/90 hover:border-blue-accent/75",
-    bar: "bg-blue-accent/65",
-    badge: "border-blue-accent/30 bg-blue-accent/10 text-blue-200",
-    dot: "bg-blue-accent/80",
-    text: "text-blue-200",
+      "border-dashed border-blue-300 bg-blue-50/70 hover:border-blue-500 shadow-xs",
+    bar: "bg-blue-500",
+    badge: "border-blue-200 bg-white text-blue-800",
+    dot: "bg-blue-500",
+    text: "text-blue-700",
     selectedClass: "cl-node-selected-indirect",
-    handle: "!bg-blue-accent",
+    handle: "!bg-blue-500",
     Icon: FlaskConical,
   },
   unchanged: {
     container:
-      "border-slate-accent/40 bg-[#10141d]/95 hover:border-border-strong",
-    bar: "bg-slate-accent/70",
-    badge: "border-border-strong bg-canvas/70 text-ink-muted",
-    dot: "bg-slate-accent",
-    text: "text-ink-secondary",
+      "border-zinc-300 bg-white hover:border-zinc-400 shadow-xs",
+    bar: "bg-zinc-400",
+    badge: "border-zinc-200 bg-zinc-50 text-zinc-600",
+    dot: "bg-zinc-400",
+    text: "text-zinc-600",
     selectedClass: "cl-node-selected-default",
-    handle: "!bg-slate-accent",
+    handle: "!bg-zinc-400",
     Icon: Code2,
   },
   sink: {
     container:
-      "border-dashed border-violet-accent/70 bg-violet-accent/12 hover:border-violet-accent",
-    bar: "bg-violet-accent",
-    badge: "border-violet-accent/40 bg-canvas/75 text-violet-100",
-    dot: "bg-violet-accent",
-    text: "text-violet-200",
+      "border-dashed border-indigo-300 bg-indigo-50/70 hover:border-indigo-500 shadow-xs",
+    bar: "bg-indigo-500",
+    badge: "border-indigo-200 bg-white text-indigo-800",
+    dot: "bg-indigo-500",
+    text: "text-indigo-700",
     selectedClass: "cl-node-selected-indirect",
-    handle: "!bg-violet-accent",
+    handle: "!bg-indigo-500",
     Icon: Layers,
   },
   unresolved: {
     container:
-      "border-dashed border-amber-accent/55 bg-[#191610]/95 hover:border-amber-accent",
-    bar: "bg-amber-accent",
-    badge: "border-amber-accent/35 bg-amber-accent/12 text-amber-200",
-    dot: "bg-amber-accent",
-    text: "text-amber-200",
+      "border-dashed border-amber-300 bg-amber-50/90 hover:border-amber-500 shadow-xs",
+    bar: "bg-amber-500",
+    badge: "border-amber-200 bg-white text-amber-800",
+    dot: "bg-amber-500",
+    text: "text-amber-700",
     selectedClass: "cl-node-selected-default",
-    handle: "!bg-amber-accent",
+    handle: "!bg-amber-500",
     Icon: AlertTriangle,
   },
-  // Legacy alias kept compatible with existing graph-builder callers/tests.
   intermediate: {
     container:
-      "border-slate-accent/40 bg-[#10141d]/95 hover:border-border-strong",
-    bar: "bg-slate-accent/70",
-    badge: "border-border-strong bg-canvas/70 text-ink-muted",
-    dot: "bg-slate-accent",
-    text: "text-ink-secondary",
+      "border-zinc-300 bg-white hover:border-zinc-400 shadow-xs",
+    bar: "bg-zinc-400",
+    badge: "border-zinc-200 bg-zinc-50 text-zinc-600",
+    dot: "bg-zinc-400",
+    text: "text-zinc-600",
     selectedClass: "cl-node-selected-default",
-    handle: "!bg-slate-accent",
+    handle: "!bg-zinc-400",
     Icon: Code2,
   },
 } as const;
@@ -142,23 +141,22 @@ export function FunctionNode({
     <div
       title={`${data.subtitle}\n${data.sourceFile} · ${data.badge}`}
       className={cn(
-        "group relative w-[224px] h-[66px] overflow-hidden rounded-xl border backdrop-blur-sm transition-all duration-150",
+        "group relative w-[224px] h-[66px] overflow-hidden rounded-xl border transition-all duration-150 hover:-translate-y-0.5",
         cfg.container,
         selected && cfg.selectedClass,
-        data.dimmed && "opacity-20 saturate-50",
+        data.dimmed && "opacity-25 saturate-50",
       )}
     >
-      {/* Left accent rail — crisp semantic cue at every zoom level */}
       <div
         aria-hidden="true"
-        className={cn("absolute inset-y-0 left-0 w-[3px]", cfg.bar)}
+        className={cn("absolute inset-y-0 left-0 w-[3.5px]", cfg.bar)}
       />
 
       <Handle
         type="target"
         position={targetPosition}
         className={cn(
-          "!h-2 !w-2 !border !border-canvas opacity-80 transition-transform group-hover:scale-125",
+          "!h-2 !w-2 !border !border-white opacity-90 transition-transform group-hover:scale-125",
           cfg.handle,
         )}
       />
@@ -166,23 +164,21 @@ export function FunctionNode({
       {isLowZoom ? (
         <div className="flex h-full items-center gap-2 pl-4 pr-3">
           <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", cfg.dot)} />
-          <span className="truncate font-mono text-sm font-bold text-ink">
+          <span className="truncate font-mono text-sm font-bold text-zinc-900">
             {data.label}
           </span>
         </div>
       ) : (
         <div className="flex h-full flex-col justify-between py-2 pl-3.5 pr-2.5">
-          {/* Function name + icon */}
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex min-w-0 items-center gap-1.5">
             <Icon className={cn("h-3.5 w-3.5 shrink-0", cfg.text)} />
-            <span className="truncate font-mono text-[12px] font-semibold text-ink">
+            <span className="truncate font-mono text-[12px] font-semibold text-zinc-900">
               {data.label}
             </span>
           </div>
 
-          {/* File context + compact status badge */}
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <span className="truncate font-mono text-[9.5px] text-ink-muted">
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <span className="truncate font-mono text-[9.5px] text-zinc-600">
               {data.sourceFile}
             </span>
             <span
@@ -201,7 +197,7 @@ export function FunctionNode({
         type="source"
         position={sourcePosition}
         className={cn(
-          "!h-2 !w-2 !border !border-canvas opacity-80 transition-transform group-hover:scale-125",
+          "!h-2 !w-2 !border !border-white opacity-90 transition-transform group-hover:scale-125",
           cfg.handle,
         )}
       />

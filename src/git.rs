@@ -81,6 +81,82 @@ pub struct FileDiff {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Read-only snapshot of Git commit history keywords used solely to assess
+/// whether historical risk-model validation data exists.
+///
+/// Never used inside the primary risk score because keyword matches cannot
+/// establish causal links between an earlier change and a later fix/revert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalValidationScan {
+    pub commits_inspected: usize,
+    pub fix_keyword_commits: usize,
+    pub revert_commits: usize,
+    pub truncated: bool,
+}
+
+/// Inspect up to `max_commits` first-parent commits ending at `target_ref` for
+/// fix/revert commit metadata without reading the working tree.
+pub fn scan_historical_validation_signals(
+    repo_path: &Path,
+    target_ref: &str,
+    max_commits: usize,
+) -> Result<HistoricalValidationScan> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+    let target_obj = repo
+        .revparse_single(target_ref)
+        .with_context(|| format!("Git ref '{target_ref}' does not exist in this repository"))?;
+    let target_commit = target_obj
+        .peel_to_commit()
+        .with_context(|| format!("Git ref '{target_ref}' could not be peeled to a commit"))?;
+
+    let mut current = Some(target_commit);
+    let mut commits_inspected = 0usize;
+    let mut fix_keyword_commits = 0usize;
+    let mut revert_commits = 0usize;
+    let mut truncated = false;
+
+    while let Some(commit) = current {
+        if commits_inspected >= max_commits {
+            truncated = true;
+            break;
+        }
+        commits_inspected += 1;
+        let summary = commit.summary().unwrap_or("");
+        let lower = summary.to_ascii_lowercase();
+        if lower.starts_with("revert ") || lower.starts_with("revert\"") {
+            revert_commits += 1;
+        } else if lower.contains("hotfix")
+            || lower.contains("bugfix")
+            || lower.contains("regression")
+            || contains_word(&lower, "fix")
+            || contains_word(&lower, "fixed")
+            || contains_word(&lower, "fixes")
+            || contains_word(&lower, "bug")
+        {
+            fix_keyword_commits += 1;
+        }
+        current = if commit.parent_count() > 0 {
+            commit.parent(0).ok()
+        } else {
+            None
+        };
+    }
+
+    Ok(HistoricalValidationScan {
+        commits_inspected,
+        fix_keyword_commits,
+        revert_commits,
+        truncated,
+    })
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == needle)
+}
+
 /// Open the repository at `repo_path` and diff `base_ref` against
 /// `target_ref`.
 ///
@@ -553,6 +629,41 @@ pub fn list_files_named(
         if name == target_name {
             let path = format!("{prefix}{name}");
             if !path.split('/').any(|seg| seg == "node_modules") {
+                collected.insert(path);
+            }
+        }
+        git2::TreeWalkResult::Ok
+    })
+    .with_context(|| format!("Failed to walk tree at '{ref_name}'"))?;
+
+    Ok(collected.into_iter().collect())
+}
+
+/// Enumerate committed `tsconfig.json`, `tsconfig.*.json`, and `jsconfig.json`
+/// files outside dependency/build directories for conservative alias resolution.
+pub fn list_js_config_files(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
+    let repo = Repository::open(repo_path)
+        .with_context(|| format!("Could not open Git repository at {}", repo_path.display()))?;
+
+    let tree = resolve_tree(&repo, ref_name)
+        .with_context(|| format!("Could not resolve ref '{ref_name}' to a tree"))?;
+
+    let mut collected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return git2::TreeWalkResult::Ok;
+        }
+        let Some(name) = entry.name() else {
+            return git2::TreeWalkResult::Ok;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_cfg = lower == "tsconfig.json"
+            || lower == "jsconfig.json"
+            || (lower.starts_with("tsconfig.") && lower.ends_with(".json"));
+        if is_cfg {
+            let path = format!("{prefix}{name}");
+            if !js_ts_path_has_excluded_component(&path) {
                 collected.insert(path);
             }
         }

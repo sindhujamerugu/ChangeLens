@@ -4,6 +4,7 @@
 //! [`pipeline`] orchestrator and the Phase 4 Axum REST [`api`].
 
 pub mod api;
+pub mod automation;
 pub mod diff;
 pub mod git;
 pub mod github;

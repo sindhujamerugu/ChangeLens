@@ -24,6 +24,9 @@ const EvidencePage = lazy(() =>
 const HistoryPage = lazy(() =>
   import("@/pages/HistoryPage").then((m) => ({ default: m.HistoryPage })),
 );
+const AutomationPage = lazy(() =>
+  import("@/pages/AutomationPage").then((m) => ({ default: m.AutomationPage })),
+);
 
 function withSuspense(node: ReactNode) {
   return <Suspense fallback={<RouteFallback />}>{node}</Suspense>;
@@ -40,6 +43,7 @@ export const router = createBrowserRouter([
       { path: "explorer", element: withSuspense(<ExplorerPage />) },
       { path: "risk", element: withSuspense(<RiskPage />) },
       { path: "evidence", element: withSuspense(<EvidencePage />) },
+      { path: "automation", element: withSuspense(<AutomationPage />) },
       { path: "history", element: withSuspense(<HistoryPage />) },
     ],
   },

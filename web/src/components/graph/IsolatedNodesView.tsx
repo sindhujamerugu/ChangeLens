@@ -31,22 +31,22 @@ const REASON_META: Record<
 > = {
   "test-function": {
     label: "Test Function",
-    badgeClass: "border-blue-accent/35 bg-blue-accent/10 text-blue-200",
+    badgeClass: "border-blue-accent/35 bg-blue-accent/10 text-blue-800",
     Icon: FlaskConical,
   },
   "entry-point": {
     label: "Entry Point",
-    badgeClass: "border-cyan-accent/40 bg-cyan-accent/12 text-cyan-200",
+    badgeClass: "border-cyan-accent/40 bg-cyan-accent/12 text-sky-800",
     Icon: Terminal,
   },
   "callers-also-changed": {
     label: "Callers Also Changed",
-    badgeClass: "border-violet-accent/40 bg-violet-accent/12 text-violet-200",
+    badgeClass: "border-violet-accent/40 bg-violet-accent/12 text-indigo-800",
     Icon: GitCommitHorizontal,
   },
   "no-crate-roots": {
     label: "No Crate Roots",
-    badgeClass: "border-amber-accent/40 bg-amber-accent/12 text-amber-200",
+    badgeClass: "border-amber-accent/40 bg-amber-accent/12 text-amber-800",
     Icon: Info,
   },
   "no-resolved-caller": {
@@ -95,7 +95,7 @@ export function IsolatedNodesView({
       aria-label="Isolated changed functions"
       className="surface-card space-y-4 rounded-2xl p-5"
     >
-      <div className="flex items-start gap-3 rounded-xl border border-cyan-accent/30 bg-cyan-accent/8 px-4 py-3 text-xs leading-relaxed text-cyan-100">
+      <div className="flex items-start gap-3 rounded-xl border border-cyan-accent/30 bg-cyan-accent/8 px-4 py-3 text-xs leading-relaxed text-sky-900">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-cyan-accent" />
         <div>
           <p className="font-semibold">
@@ -138,7 +138,7 @@ export function IsolatedNodesView({
             className={cn(
               "rounded-full border px-2.5 py-1 text-[10px] font-medium transition-colors",
               reasonFilter === "ALL"
-                ? "border-cyan-accent/50 bg-cyan-accent/15 text-cyan-100"
+                ? "border-cyan-accent/50 bg-cyan-accent/15 text-sky-900"
                 : "border-border-subtle bg-canvas/50 text-ink-muted hover:text-ink",
             )}
           >
@@ -199,7 +199,7 @@ export function IsolatedNodesView({
                     className="cursor-pointer transition-colors hover:bg-cyan-accent/5"
                   >
                     <td
-                      className="max-w-[240px] truncate px-4 py-2.5 font-mono font-semibold text-cyan-200"
+                      className="max-w-[240px] truncate px-4 py-2.5 font-mono font-semibold text-sky-800"
                       title={entry.matched.matched_symbol.display}
                     >
                       {entry.matched.matched_symbol.fn_name}
@@ -227,7 +227,7 @@ export function IsolatedNodesView({
                     <td className="px-4 py-2.5 text-[11px] leading-relaxed text-ink-muted">
                       {entry.explanation}
                       {entry.outgoingUnresolvedCount > 0 && (
-                        <span className="ml-1.5 font-mono text-[10px] text-amber-200/90">
+                        <span className="ml-1.5 font-mono text-[10px] text-amber-800/90">
                           ({entry.outgoingUnresolvedCount} outgoing unresolved)
                         </span>
                       )}

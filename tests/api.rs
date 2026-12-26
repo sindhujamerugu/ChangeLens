@@ -921,6 +921,14 @@ async fn unsupported_only_diff_reports_no_supported_files_and_unknown_risk() {
     assert!(body["risk_assessment"]["score"].is_null());
     assert_eq!(body["risk_assessment"]["level"], "Unknown");
     assert_eq!(body["risk_assessment"]["data_completeness_pct"], 0);
+    assert_eq!(body["risk_assessment"]["risk_category"], "UNKNOWN");
+    assert!(body["risk_assessment"]["intelligence_score"].is_null());
+    assert_eq!(body["risk_assessment"]["confidence"]["band"], "NONE");
+    assert_eq!(body["risk_assessment"]["confidence"]["score_pct"], 0);
+    assert_eq!(
+        body["risk_assessment"]["historical_validation"]["feasible"],
+        false
+    );
     for f in body["risk_assessment"]["factors"].as_array().unwrap() {
         assert_eq!(
             f["status"], "Unavailable",
@@ -1099,4 +1107,31 @@ async fn real_ai_incident_response_agent_snapshot_if_cached() {
         "expected DashboardPage.jsx -> api.js::getIncidents edge; total edges = {}",
         edges.len()
     );
+    assert!(
+        body["risk_assessment"]["intelligence_score"]
+            .as_u64()
+            .is_some()
+    );
+    assert!(matches!(
+        body["risk_assessment"]["risk_category"].as_str(),
+        Some("MEDIUM" | "HIGH" | "CRITICAL")
+    ));
+    assert_eq!(body["risk_assessment"]["confidence"]["band"], "LOW");
+    assert_eq!(
+        body["risk_assessment"]["dimensions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        body["risk_assessment"]["historical_validation"]["feasible"],
+        false
+    );
+    let rm = &body["graph_stats"]["resolution_metrics"];
+    let sum = rm["resolved_call_sites"].as_u64().unwrap()
+        + rm["ambiguous_call_sites"].as_u64().unwrap()
+        + rm["unsupported_call_sites"].as_u64().unwrap()
+        + rm["unresolved_call_sites"].as_u64().unwrap();
+    assert_eq!(sum, rm["total_call_sites"].as_u64().unwrap());
 }

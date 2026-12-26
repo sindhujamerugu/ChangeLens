@@ -95,7 +95,7 @@ export function CommitDropdown({
       >
         {selected ? (
           <div className="flex min-w-0 items-center gap-2">
-            <span className="shrink-0 rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+            <span className="shrink-0 rounded bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700">
               {selected.short_hash}
             </span>
             <span className="truncate font-medium text-ink">
@@ -156,28 +156,28 @@ export function CommitDropdown({
                       className={cn(
                         "flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors",
                         isSelected
-                          ? "bg-cyan-accent/15 text-cyan-100"
+                          ? "bg-cyan-accent/15 text-sky-900"
                           : "hover:bg-surface-elevated text-ink-secondary",
                       )}
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <GitCommitHorizontal className="h-3 w-3 shrink-0 text-cyan-accent" />
-                          <span className="font-mono text-[10px] font-semibold text-cyan-300">
+                          <span className="font-mono text-[10px] font-semibold text-sky-700">
                             {commit.short_hash}
                           </span>
                           {isHead && (
-                            <span className="rounded bg-emerald-accent/15 px-1 py-0.5 font-mono text-[9px] font-medium text-emerald-200">
+                            <span className="rounded bg-emerald-accent/15 px-1 py-0.5 font-mono text-[9px] font-medium text-emerald-800">
                               HEAD
                             </span>
                           )}
                           {commit.is_merge && (
-                            <span className="rounded bg-violet-accent/15 px-1 py-0.5 font-mono text-[9px] font-medium text-violet-200">
+                            <span className="rounded bg-violet-accent/15 px-1 py-0.5 font-mono text-[9px] font-medium text-indigo-800">
                               merge
                             </span>
                           )}
                           {commit.is_initial && (
-                            <span className="rounded bg-amber-accent/15 px-1 py-0.5 font-mono text-[9px] font-medium text-amber-200">
+                            <span className="rounded bg-amber-accent/15 px-1 py-0.5 font-mono text-[9px] font-medium text-amber-800">
                               initial
                             </span>
                           )}

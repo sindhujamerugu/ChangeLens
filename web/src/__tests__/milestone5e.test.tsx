@@ -286,11 +286,11 @@ describe("Milestone 5e — Risk Intelligence", () => {
     expect(screen.getByText("Risk Assessment Was Skipped")).toBeInTheDocument();
   });
 
-  it("uses rose tone consistently for both High and Critical risk levels", () => {
-    expect(riskLevelTone("High")).toContain("rose");
-    expect(riskLevelTone("Critical")).toContain("rose");
+  it("uses light-theme green, amber, orange, red, and neutral tones across risk levels", () => {
+    expect(riskLevelTone("High")).toContain("orange");
+    expect(riskLevelTone("Critical")).toContain("red");
     expect(riskLevelTone("Moderate")).toContain("amber");
     expect(riskLevelTone("Low")).toContain("emerald");
-    expect(riskLevelTone("Unknown")).toContain("slate");
+    expect(riskLevelTone("Unknown")).toContain("zinc");
   });
 });

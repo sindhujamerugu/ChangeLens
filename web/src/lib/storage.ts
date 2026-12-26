@@ -1,6 +1,7 @@
 import type { AnalyzeApiRequest, AnalyzeApiResponse } from "@/types/api";
 import type {
   AnalysisHistoryEntry,
+  GitHubHistoryMeta,
   HistorySummary,
   RecentRepoEntry,
 } from "@/types/workspace";
@@ -87,7 +88,9 @@ export function buildHistorySummary(
 
   return {
     anyChangedFiles: response.metadata.any_changed_files,
-    changedFileCount: response.changed_files.length,
+    changedFileCount:
+      response.analysis_coverage?.total_changed_files ??
+      response.changed_files.length,
     changedFunctionCount: response.metadata.total_changed_functions,
     directImpactCount: hasGraph ? response.directly_impacted.length : null,
     indirectImpactCount: hasGraph ? response.indirectly_impacted.length : null,
@@ -164,6 +167,7 @@ function persistHistorySafely(entries: AnalysisHistoryEntry[]): AnalysisHistoryE
 export function addHistoryEntry(
   request: Required<AnalyzeApiRequest>,
   response: AnalyzeApiResponse,
+  github?: GitHubHistoryMeta,
 ): { entry: AnalysisHistoryEntry; history: AnalysisHistoryEntry[] } {
   const serializedSize = new TextEncoder().encode(
     JSON.stringify(response),
@@ -179,6 +183,7 @@ export function addHistoryEntry(
     id,
     createdAt: new Date().toISOString(),
     request: { ...request },
+    ...(github ? { github: { ...github } } : {}),
     summary: buildHistorySummary(response),
     response: tooLarge ? null : response,
     responseOmittedForSize: tooLarge,

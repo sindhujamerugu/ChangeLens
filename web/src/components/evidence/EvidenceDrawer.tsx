@@ -26,8 +26,8 @@ export function EvidenceDrawerContent({
               className={cn(
                 "rounded-md border px-2 py-0.5 text-xs font-medium",
                 relationship === "direct"
-                  ? "border-cyan-accent/35 bg-cyan-accent/10 text-cyan-200"
-                  : "border-blue-accent/35 bg-blue-accent/10 text-blue-200",
+                  ? "border-cyan-accent/35 bg-cyan-accent/10 text-sky-800"
+                  : "border-blue-accent/35 bg-blue-accent/10 text-blue-800",
               )}
             >
               {relationship === "direct"
@@ -60,11 +60,11 @@ export function EvidenceDrawerContent({
               className={cn(
                 "rounded-md border px-2 py-0.5 text-xs font-medium",
                 item.match_status === "Confirmed"
-                  ? "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-200"
+                  ? "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-800"
                   : item.match_status === "Probable"
-                    ? "border-cyan-accent/35 bg-cyan-accent/10 text-cyan-200"
+                    ? "border-cyan-accent/35 bg-cyan-accent/10 text-sky-800"
                     : item.match_status === "Ambiguous"
-                      ? "border-amber-accent/35 bg-amber-accent/10 text-amber-200"
+                      ? "border-amber-accent/35 bg-amber-accent/10 text-amber-800"
                       : "border-slate-accent/35 bg-slate-accent/15 text-ink-muted",
               )}
             >
@@ -86,7 +86,7 @@ export function EvidenceDrawerContent({
               title="Matched Target Symbol"
             />
           ) : (
-            <div className="rounded-xl border border-amber-accent/30 bg-amber-accent/10 p-4 text-xs text-amber-100">
+            <div className="rounded-xl border border-amber-accent/30 bg-amber-accent/10 p-4 text-xs text-amber-900">
               No single symbol was uniquely matched for{" "}
               <code className="font-mono font-semibold">{item.fn_name}</code>.
             </div>
@@ -122,13 +122,13 @@ export function EvidenceDrawerContent({
           <div className="rounded-xl border border-amber-accent/35 bg-amber-accent/10 p-4">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-accent" />
-              <div className="space-y-1 text-xs text-amber-100">
+              <div className="space-y-1 text-xs text-amber-900">
                 <p className="font-semibold">
                   Unresolved Call — Not Propagated as Impact
                 </p>
                 <p className="opacity-85">
                   Target{" "}
-                  <code className="rounded bg-black/25 px-1 font-mono">
+                  <code className="rounded bg-zinc-900/5 px-1 font-mono">
                     {target || "(complex expression)"}
                   </code>{" "}
                   could not be conservatively resolved and was excluded from BFS
@@ -143,7 +143,7 @@ export function EvidenceDrawerContent({
               <div className="text-[10px] uppercase tracking-wider text-ink-subtle">
                 Reason
               </div>
-              <div className="mt-1 font-mono font-semibold text-amber-300">
+              <div className="mt-1 font-mono font-semibold text-amber-700">
                 {item.reason}
               </div>
             </div>
@@ -253,7 +253,7 @@ export function EvidenceDrawerContent({
               <div className="text-[10px] uppercase tracking-wider text-ink-subtle">
                 Status
               </div>
-              <div className="mt-1 font-mono text-amber-300">{item.status}</div>
+              <div className="mt-1 font-mono text-amber-700">{item.status}</div>
             </div>
             <div>
               <div className="text-[10px] uppercase tracking-wider text-ink-subtle">
@@ -330,7 +330,7 @@ export function EvidenceDrawer({ evidence, onClose }: EvidenceDrawerProps) {
       aria-label={heading}
     >
       <div
-        className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+        className="fixed inset-0 bg-zinc-900/5 backdrop-blur-xs"
         onClick={onClose}
         aria-hidden="true"
       />

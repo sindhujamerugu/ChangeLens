@@ -44,9 +44,9 @@ const FACTOR_META: Record<string, FactorMeta> = {
 function statusBadgeTone(status: RiskFactorDto["status"]): string {
   switch (status) {
     case "Available":
-      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-300";
+      return "border-emerald-accent/35 bg-emerald-accent/10 text-emerald-700";
     case "Partial":
-      return "border-amber-accent/35 bg-amber-accent/10 text-amber-200";
+      return "border-amber-accent/35 bg-amber-accent/10 text-amber-800";
     case "Unavailable":
     default:
       return "border-slate-accent/35 bg-slate-accent/15 text-ink-muted";
@@ -68,7 +68,7 @@ export function FactorCard({ factor }: { factor: RiskFactorDto }) {
         : HelpCircle;
 
   return (
-    <article className="surface-card flex flex-col gap-4 rounded-2xl p-5">
+    <article className="surface-card card-interactive flex flex-col gap-4 rounded-2xl p-5">
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-1">
@@ -78,8 +78,8 @@ export function FactorCard({ factor }: { factor: RiskFactorDto }) {
               className={cn(
                 "rounded border px-1.5 py-0.5 text-[10px] font-medium",
                 factor.nature === "MeasuredFact"
-                  ? "border-blue-accent/35 bg-blue-accent/10 text-blue-200"
-                  : "border-violet-accent/35 bg-violet-accent/10 text-violet-200",
+                  ? "border-blue-accent/35 bg-blue-accent/10 text-blue-800"
+                  : "border-violet-accent/35 bg-violet-accent/10 text-indigo-800",
               )}
             >
               {factor.nature}
@@ -161,13 +161,13 @@ export function FactorCard({ factor }: { factor: RiskFactorDto }) {
                     </div>
                     <div>
                       <div className="text-[10px] text-ink-subtle">Direct</div>
-                      <div className="font-mono font-semibold text-cyan-300">
+                      <div className="font-mono font-semibold text-sky-700">
                         {ev.direct_impacted_count}
                       </div>
                     </div>
                     <div>
                       <div className="text-[10px] text-ink-subtle">Indirect</div>
-                      <div className="font-mono font-semibold text-blue-300">
+                      <div className="font-mono font-semibold text-blue-700">
                         {ev.indirect_impacted_count}
                       </div>
                     </div>
@@ -218,14 +218,14 @@ export function FactorCard({ factor }: { factor: RiskFactorDto }) {
                       <span>{ev.window_days}d</span>
                       <span>{ev.commits_inspected} inspected</span>
                       {ev.truncated && (
-                        <span className="text-amber-300">truncated</span>
+                        <span className="text-amber-700">truncated</span>
                       )}
                       <span
                         className={cn(
                           "rounded border px-1.5 py-0.5 text-[10px]",
                           ev.churn_status === "Complete"
-                            ? "border-emerald-accent/30 bg-emerald-accent/10 text-emerald-300"
-                            : "border-amber-accent/30 bg-amber-accent/10 text-amber-200",
+                            ? "border-emerald-accent/30 bg-emerald-accent/10 text-emerald-700"
+                            : "border-amber-accent/30 bg-amber-accent/10 text-amber-800",
                         )}
                       >
                         {ev.churn_status}
@@ -268,7 +268,7 @@ export function FactorCard({ factor }: { factor: RiskFactorDto }) {
                     </div>
 
                     {ev.associated_integration_test_files.length > 0 && (
-                      <ul className="space-y-1 border-t border-border-subtle pt-2 font-mono text-[11px] text-emerald-200">
+                      <ul className="space-y-1 border-t border-border-subtle pt-2 font-mono text-[11px] text-emerald-800">
                         {ev.associated_integration_test_files.map((f) => (
                           <li key={f} className="break-all">
                             {f}
@@ -277,7 +277,7 @@ export function FactorCard({ factor }: { factor: RiskFactorDto }) {
                       </ul>
                     )}
 
-                    <div className="flex items-start gap-2 rounded-lg border border-violet-accent/25 bg-violet-accent/5 px-2.5 py-2 text-[11px] text-violet-100">
+                    <div className="flex items-start gap-2 rounded-lg border border-violet-accent/25 bg-violet-accent/5 px-2.5 py-2 text-[11px] text-indigo-900">
                       <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-accent" />
                       <span>{ev.disclaimer}</span>
                     </div>

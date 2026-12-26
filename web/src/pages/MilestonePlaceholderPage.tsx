@@ -14,7 +14,7 @@ export function MilestonePlaceholderPage({
 }: MilestonePlaceholderPageProps) {
   return (
     <div className="surface-card flex flex-col items-start gap-4 rounded-2xl p-8">
-      <div className="inline-flex items-center gap-2 rounded-full border border-cyan-accent/30 bg-cyan-accent/10 px-3 py-1 text-xs font-medium text-cyan-200">
+      <div className="inline-flex items-center gap-2 rounded-full border border-cyan-accent/30 bg-cyan-accent/10 px-3 py-1 text-xs font-medium text-sky-800">
         <Layers className="h-3.5 w-3.5 text-cyan-accent" />
         <span>Scheduled for {milestone}</span>
       </div>

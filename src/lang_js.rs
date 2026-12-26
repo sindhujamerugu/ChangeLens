@@ -89,11 +89,23 @@ fn new_parser(grammar: JsGrammar) -> Result<Parser> {
 // Output bundle merged cleanly into pipeline's GraphBundle
 // ---------------------------------------------------------------------------
 
+/// Structured diagnostic emitted during JS/TS graph analysis so failures
+/// are never silently hidden as clean zero-edge output.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JsTsDiagnostic {
+    pub file: String,
+    pub stage: String,
+    pub category: String,
+    pub message: String,
+}
+
 #[derive(Debug, Default)]
 pub struct JsTsGraphData {
     pub nodes: Vec<FunctionNode>,
     pub edges: Vec<(SymbolId, SymbolId, ResolvedEdge)>,
     pub unresolved_calls: Vec<UnresolvedCall>,
+    pub external_call_count: usize,
+    pub diagnostics: Vec<JsTsDiagnostic>,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +143,7 @@ struct ReExportNamed {
 #[derive(Debug, Clone)]
 struct ParsedJsModule {
     file: String,
+    has_syntax_errors: bool,
     functions: Vec<JsFunctionDef>,
     /// Top-level free function names -> SymbolIds (may have >1 on duplicate declarations).
     top_level_fns: BTreeMap<String, Vec<SymbolId>>,
@@ -269,6 +282,342 @@ fn make_span(name: &str, node: Node) -> FunctionSpan {
 }
 
 // ---------------------------------------------------------------------------
+// Conservative tsconfig.json / jsconfig.json path-alias resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct PathAliasRule {
+    config_dir: String,
+    pattern_prefix: String,
+    pattern_suffix: String,
+    has_wildcard: bool,
+    targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct JsPathConfig {
+    config_dir: String,
+    base_url: Option<String>,
+    rules: Vec<PathAliasRule>,
+}
+
+/// Strip JSONC line (`//`) and block (`/* */`) comments plus trailing commas
+/// outside quoted string literals so standard `tsconfig*.json` files parse cleanly.
+fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut in_string = false;
+
+    while i < len {
+        if in_string {
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            if ch == '\\' && i + ch.len_utf8() < len {
+                let next = input[i + ch.len_utf8()..].chars().next().unwrap_or(' ');
+                out.push(next);
+                i += ch.len_utf8() + next.len_utf8();
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Remove trailing commas before `}` or `]` outside strings.
+    let chars: Vec<char> = out.chars().collect();
+    let mut cleaned = String::with_capacity(out.len());
+    let mut idx = 0usize;
+    let mut in_str = false;
+    while idx < chars.len() {
+        let c = chars[idx];
+        if in_str {
+            cleaned.push(c);
+            if c == '\\' && idx + 1 < chars.len() {
+                cleaned.push(chars[idx + 1]);
+                idx += 2;
+                continue;
+            }
+            if c == '"' {
+                in_str = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            cleaned.push(c);
+            idx += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut j = idx + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                idx += 1;
+                continue;
+            }
+        }
+        cleaned.push(c);
+        idx += 1;
+    }
+    cleaned
+}
+
+fn load_js_path_configs(
+    repo_path: &Path,
+    ref_name: &str,
+    diagnostics: &mut Vec<JsTsDiagnostic>,
+) -> Vec<JsPathConfig> {
+    let config_files = match git::list_js_config_files(repo_path, ref_name) {
+        Ok(f) => f,
+        Err(err) => {
+            diagnostics.push(JsTsDiagnostic {
+                file: "(repository root)".to_string(),
+                stage: "tsconfig_discovery".to_string(),
+                category: "FileListingFailed".to_string(),
+                message: format!(
+                    "Could not enumerate tsconfig/jsconfig files at '{ref_name}': {err:#}"
+                ),
+            });
+            return Vec::new();
+        }
+    };
+
+    let mut configs: Vec<JsPathConfig> = Vec::new();
+    for cfg_path in config_files {
+        let raw = match git::read_blob(repo_path, ref_name, &cfg_path) {
+            Ok(s) => s,
+            Err(err) => {
+                diagnostics.push(JsTsDiagnostic {
+                    file: cfg_path,
+                    stage: "tsconfig_read".to_string(),
+                    category: "UnreadableFile".to_string(),
+                    message: format!("Could not read config blob at '{ref_name}': {err:#}"),
+                });
+                continue;
+            }
+        };
+        let cleaned = strip_jsonc(&raw);
+        let parsed: serde_json::Value = match serde_json::from_str(&cleaned) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let cfg_dir = cfg_path
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        let Some(opts) = parsed.get("compilerOptions").and_then(|v| v.as_object()) else {
+            continue;
+        };
+
+        let base_url = opts
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .map(|b| normalize_relative_path(&cfg_dir, b).unwrap_or_default());
+
+        let mut rules: Vec<PathAliasRule> = Vec::new();
+        if let Some(paths_obj) = opts.get("paths").and_then(|v| v.as_object()) {
+            for (pattern, targets_val) in paths_obj {
+                let Some(arr) = targets_val.as_array() else {
+                    continue;
+                };
+                let targets: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                if let Some((pre, suf)) = pattern.split_once('*') {
+                    // Reject patterns with multiple wildcards conservatively.
+                    if suf.contains('*') {
+                        continue;
+                    }
+                    rules.push(PathAliasRule {
+                        config_dir: cfg_dir.clone(),
+                        pattern_prefix: pre.to_string(),
+                        pattern_suffix: suf.to_string(),
+                        has_wildcard: true,
+                        targets,
+                    });
+                } else {
+                    rules.push(PathAliasRule {
+                        config_dir: cfg_dir.clone(),
+                        pattern_prefix: pattern.to_string(),
+                        pattern_suffix: String::new(),
+                        has_wildcard: false,
+                        targets,
+                    });
+                }
+            }
+        }
+        if base_url.is_some() || !rules.is_empty() {
+            rules.sort_by(|a, b| {
+                b.pattern_prefix
+                    .len()
+                    .cmp(&a.pattern_prefix.len())
+                    .then_with(|| a.pattern_prefix.cmp(&b.pattern_prefix))
+            });
+            configs.push(JsPathConfig {
+                config_dir: cfg_dir,
+                base_url,
+                rules,
+            });
+        }
+    }
+
+    // Prefer deeper (more specific) config directories first.
+    configs.sort_by(|a, b| {
+        b.config_dir
+            .len()
+            .cmp(&a.config_dir.len())
+            .then_with(|| a.config_dir.cmp(&b.config_dir))
+    });
+    configs
+}
+
+fn resolve_module_specifier_with_configs(
+    from_file: &str,
+    specifier: &str,
+    file_set: &BTreeSet<String>,
+    configs: &[JsPathConfig],
+) -> Option<String> {
+    if let Some(rel) = resolve_module_specifier(from_file, specifier, file_set) {
+        return Some(rel);
+    }
+    if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
+        return None;
+    }
+
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    for cfg in configs {
+        let applies =
+            cfg.config_dir.is_empty() || from_file.starts_with(&format!("{}/", cfg.config_dir));
+        if !applies {
+            continue;
+        }
+        // 1. Check compilerOptions.paths rules.
+        for rule in &cfg.rules {
+            let captured = if rule.has_wildcard {
+                specifier
+                    .strip_prefix(&rule.pattern_prefix)
+                    .and_then(|rest| rest.strip_suffix(&rule.pattern_suffix))
+            } else if specifier == rule.pattern_prefix {
+                Some("")
+            } else {
+                None
+            };
+            let Some(star_val) = captured else {
+                continue;
+            };
+            let base_dir = cfg.base_url.as_deref().unwrap_or(&rule.config_dir);
+            for target in &rule.targets {
+                let expanded = if rule.has_wildcard {
+                    target.replace('*', star_val)
+                } else {
+                    target.clone()
+                };
+                if let Some(norm) = normalize_relative_path(base_dir, &expanded)
+                    && let Some(hit) = match_path_in_file_set(&norm, file_set)
+                {
+                    matched.insert(hit);
+                }
+            }
+            // Stop at the first matching config rule inside this tsconfig.
+            if !matched.is_empty() {
+                break;
+            }
+        }
+        // 2. Fallback to baseUrl when no path alias matched.
+        if matched.is_empty()
+            && let Some(ref base_dir) = cfg.base_url
+            && let Some(norm) = normalize_relative_path(base_dir, specifier)
+            && let Some(hit) = match_path_in_file_set(&norm, file_set)
+        {
+            matched.insert(hit);
+        }
+        if !matched.is_empty() {
+            break;
+        }
+    }
+
+    // Only return a target when strictly unambiguous!
+    if matched.len() == 1 {
+        matched.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn match_path_in_file_set(normalized: &str, file_set: &BTreeSet<String>) -> Option<String> {
+    if file_set.contains(normalized) {
+        return Some(normalized.to_string());
+    }
+    for ext in JS_TS_EXTS {
+        let candidate = format!("{normalized}{ext}");
+        if file_set.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(stem) = normalized
+        .strip_suffix(".js")
+        .or_else(|| normalized.strip_suffix(".mjs"))
+        .or_else(|| normalized.strip_suffix(".cjs"))
+    {
+        for ext in [".ts", ".tsx", ".mts", ".cts"] {
+            let candidate = format!("{stem}{ext}");
+            if file_set.contains(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(stem) = normalized.strip_suffix(".jsx") {
+        let candidate = format!("{stem}.tsx");
+        if file_set.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for ext in JS_TS_EXTS {
+        let candidate = format!("{normalized}/index{ext}");
+        if file_set.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Public API — Phase 2 JS/TS dependency graph construction
 // ---------------------------------------------------------------------------
 
@@ -283,25 +632,66 @@ pub fn build_js_ts_graph(
         return Ok(JsTsGraphData::default());
     }
 
-    let package_roots =
-        git::list_files_named(repo_path, ref_name, "package.json").unwrap_or_default();
+    let mut diagnostics: Vec<JsTsDiagnostic> = Vec::new();
+    let path_configs = load_js_path_configs(repo_path, ref_name, &mut diagnostics);
+    let package_roots = match git::list_files_named(repo_path, ref_name, "package.json") {
+        Ok(roots) => roots,
+        Err(err) => {
+            diagnostics.push(JsTsDiagnostic {
+                file: "(repository root)".to_string(),
+                stage: "package_discovery".to_string(),
+                category: "FileListingFailed".to_string(),
+                message: format!(
+                    "Could not enumerate package.json project roots at '{ref_name}': {err:#}"
+                ),
+            });
+            Vec::new()
+        }
+    };
     let file_set: BTreeSet<String> = js_ts_files.iter().cloned().collect();
 
     let mut modules: BTreeMap<String, ParsedJsModule> = BTreeMap::new();
     for file in js_ts_files {
         let source = match git::read_blob(repo_path, ref_name, file) {
             Ok(s) => s,
-            Err(_) => continue,
+            Err(err) => {
+                diagnostics.push(JsTsDiagnostic {
+                    file: file.clone(),
+                    stage: "blob_read".to_string(),
+                    category: "UnreadableFile".to_string(),
+                    message: format!("Could not read committed blob at '{ref_name}': {err:#}"),
+                });
+                continue;
+            }
         };
         let crate_id = project_crate_id_for_file(file, &package_roots);
-        if let Ok(parsed) = parse_js_module(&source, file, crate_id) {
-            modules.insert(file.clone(), parsed);
+        match parse_js_module(&source, file, crate_id) {
+            Ok(parsed) => {
+                if parsed.has_syntax_errors {
+                    diagnostics.push(JsTsDiagnostic {
+                        file: file.clone(),
+                        stage: "syntax".to_string(),
+                        category: "SyntaxError".to_string(),
+                        message: "Source contains syntax errors; extracted symbols and calls may be incomplete.".to_string(),
+                    });
+                }
+                modules.insert(file.clone(), parsed);
+            }
+            Err(err) => {
+                diagnostics.push(JsTsDiagnostic {
+                    file: file.clone(),
+                    stage: "parse".to_string(),
+                    category: "ParseError".to_string(),
+                    message: format!("Failed to parse JS/TS source: {err:#}"),
+                });
+            }
         }
     }
 
     let mut nodes: Vec<FunctionNode> = Vec::new();
     let mut edges: Vec<(SymbolId, SymbolId, ResolvedEdge)> = Vec::new();
     let mut unresolved_calls: Vec<UnresolvedCall> = Vec::new();
+    let mut external_call_count: usize = 0;
 
     for module in modules.values() {
         for f in &module.functions {
@@ -314,7 +704,8 @@ pub fn build_js_ts_graph(
         }
 
         for call in &module.calls {
-            match resolve_js_call(module, call, &modules, &file_set) {
+            let resolution = resolve_js_call(module, call, &modules, &file_set, &path_configs);
+            match resolution {
                 JsResolution::Resolved(target, method) => {
                     edges.push((
                         call.caller_id.clone(),
@@ -329,7 +720,15 @@ pub fn build_js_ts_graph(
                         },
                     ));
                 }
-                JsResolution::Unresolved(reason, candidates) => {
+                other => {
+                    let (reason, candidates, is_ext) = match other {
+                        JsResolution::Unresolved(r, c) => (r, c, false),
+                        JsResolution::UnresolvedExternal(r, c) => (r, c, true),
+                        JsResolution::Resolved(_, _) => unreachable!(),
+                    };
+                    if is_ext {
+                        external_call_count += 1;
+                    }
                     let call_kind = match call.kind {
                         JsCallKind::Bare | JsCallKind::JsxComponent => CallKind::Free,
                         JsCallKind::ThisMethod | JsCallKind::Member { .. } => CallKind::Method,
@@ -395,10 +794,14 @@ pub fn build_js_ts_graph(
             ))
     });
 
+    diagnostics.sort();
+
     Ok(JsTsGraphData {
         nodes,
         edges,
         unresolved_calls,
+        external_call_count,
+        diagnostics,
     })
 }
 
@@ -474,6 +877,7 @@ fn parse_js_module(source: &str, file: &str, crate_id: CrateId) -> Result<Parsed
 
     let mut module = ParsedJsModule {
         file: file.to_string(),
+        has_syntax_errors: root.has_error(),
         functions: Vec::new(),
         top_level_fns: BTreeMap::new(),
         class_methods: BTreeMap::new(),
@@ -1501,6 +1905,49 @@ fn bind_pattern_names(node: Node, src: &[u8], env: &mut JsScopeEnv) {
 enum JsResolution {
     Resolved(SymbolId, ResolutionMethod),
     Unresolved(UnresolvedReason, Vec<SymbolId>),
+    /// Unresolved call targeting a bare external package or `node:` builtin
+    /// (never a relative path, absolute path, configured alias, or `@/`/`~/`).
+    UnresolvedExternal(UnresolvedReason, Vec<SymbolId>),
+}
+
+/// Conservatively identify whether an import specifier targets an external
+/// package or Node built-in rather than an internal repository module.
+fn is_external_js_specifier(from_file: &str, specifier: &str, configs: &[JsPathConfig]) -> bool {
+    if specifier.is_empty()
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('/')
+        || specifier.starts_with("@/")
+        || specifier.starts_with("~/")
+    {
+        return false;
+    }
+    if specifier.starts_with("node:") {
+        return true;
+    }
+    // If any applicable tsconfig/jsconfig alias rule matches this specifier,
+    // treat an unresolved target as an internal broken alias, not external.
+    for cfg in configs {
+        let applies =
+            cfg.config_dir.is_empty() || from_file.starts_with(&format!("{}/", cfg.config_dir));
+        if !applies {
+            continue;
+        }
+        for rule in &cfg.rules {
+            let matches = if rule.has_wildcard {
+                specifier
+                    .strip_prefix(&rule.pattern_prefix)
+                    .and_then(|rest| rest.strip_suffix(&rule.pattern_suffix))
+                    .is_some()
+            } else {
+                specifier == rule.pattern_prefix
+            };
+            if matches {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn resolve_js_call(
@@ -1508,6 +1955,7 @@ fn resolve_js_call(
     call: &RawJsCall,
     modules: &BTreeMap<String, ParsedJsModule>,
     file_set: &BTreeSet<String>,
+    path_configs: &[JsPathConfig],
 ) -> JsResolution {
     match &call.kind {
         JsCallKind::Complex => {
@@ -1543,14 +1991,28 @@ fn resolve_js_call(
                         Vec::new(),
                     );
                 }
-                let Some(target_file) = resolve_module_specifier(&module.file, specifier, file_set)
-                else {
-                    return JsResolution::Unresolved(
-                        UnresolvedReason::UnresolvableImport,
-                        Vec::new(),
-                    );
+                let Some(target_file) = resolve_module_specifier_with_configs(
+                    &module.file,
+                    specifier,
+                    file_set,
+                    path_configs,
+                ) else {
+                    return if is_external_js_specifier(&module.file, specifier, path_configs) {
+                        JsResolution::UnresolvedExternal(
+                            UnresolvedReason::UnresolvableImport,
+                            Vec::new(),
+                        )
+                    } else {
+                        JsResolution::Unresolved(UnresolvedReason::UnresolvableImport, Vec::new())
+                    };
                 };
-                return resolve_export_symbol(&target_file, &call.callee_name, modules, file_set);
+                return resolve_export_symbol(
+                    &target_file,
+                    &call.callee_name,
+                    modules,
+                    file_set,
+                    path_configs,
+                );
             }
             JsResolution::Unresolved(UnresolvedReason::ReceiverTypeUnknown, Vec::new())
         }
@@ -1580,15 +2042,29 @@ fn resolve_js_call(
             if let Some(import_target) = module.imports.get(&call.callee_name) {
                 return match import_target {
                     ImportTarget::Named { specifier, remote } => {
-                        let Some(target_file) =
-                            resolve_module_specifier(&module.file, specifier, file_set)
-                        else {
-                            return JsResolution::Unresolved(
-                                UnresolvedReason::UnresolvableImport,
-                                Vec::new(),
-                            );
+                        let Some(target_file) = resolve_module_specifier_with_configs(
+                            &module.file,
+                            specifier,
+                            file_set,
+                            path_configs,
+                        ) else {
+                            return if is_external_js_specifier(
+                                &module.file,
+                                specifier,
+                                path_configs,
+                            ) {
+                                JsResolution::UnresolvedExternal(
+                                    UnresolvedReason::UnresolvableImport,
+                                    Vec::new(),
+                                )
+                            } else {
+                                JsResolution::Unresolved(
+                                    UnresolvedReason::UnresolvableImport,
+                                    Vec::new(),
+                                )
+                            };
                         };
-                        resolve_export_symbol(&target_file, remote, modules, file_set)
+                        resolve_export_symbol(&target_file, remote, modules, file_set, path_configs)
                     }
                     ImportTarget::Namespace { .. } => {
                         JsResolution::Unresolved(UnresolvedReason::UnresolvableImport, Vec::new())
@@ -1605,9 +2081,17 @@ fn resolve_export_symbol(
     export_name: &str,
     modules: &BTreeMap<String, ParsedJsModule>,
     file_set: &BTreeSet<String>,
+    path_configs: &[JsPathConfig],
 ) -> JsResolution {
     let mut visited = BTreeSet::new();
-    let candidates = collect_export_candidates(file, export_name, modules, file_set, &mut visited);
+    let candidates = collect_export_candidates(
+        file,
+        export_name,
+        modules,
+        file_set,
+        path_configs,
+        &mut visited,
+    );
     match candidates.len() {
         0 => JsResolution::Unresolved(UnresolvedReason::UnresolvableImport, Vec::new()),
         1 => JsResolution::Resolved(
@@ -1626,6 +2110,7 @@ fn collect_export_candidates(
     export_name: &str,
     modules: &BTreeMap<String, ParsedJsModule>,
     file_set: &BTreeSet<String>,
+    path_configs: &[JsPathConfig],
     visited: &mut BTreeSet<(String, String)>,
 ) -> BTreeSet<SymbolId> {
     let mut out = BTreeSet::new();
@@ -1656,10 +2141,17 @@ fn collect_export_candidates(
             }
             // Also follow `import { x } from './a'; export default x;`.
             if let Some(ImportTarget::Named { specifier, remote }) = module.imports.get(local_name)
-                && let Some(target_file) = resolve_module_specifier(file, specifier, file_set)
+                && let Some(target_file) =
+                    resolve_module_specifier_with_configs(file, specifier, file_set, path_configs)
             {
-                let nested =
-                    collect_export_candidates(&target_file, remote, modules, file_set, visited);
+                let nested = collect_export_candidates(
+                    &target_file,
+                    remote,
+                    modules,
+                    file_set,
+                    path_configs,
+                    visited,
+                );
                 out.extend(nested);
             }
         }
@@ -1668,9 +2160,17 @@ fn collect_export_candidates(
     // 3. Explicit named re-exports (`export { a as b } from './other'`).
     if let Some(re_list) = module.re_exports.get(export_name) {
         for re in re_list {
-            if let Some(target_file) = resolve_module_specifier(file, &re.specifier, file_set) {
-                let nested =
-                    collect_export_candidates(&target_file, &re.remote, modules, file_set, visited);
+            if let Some(target_file) =
+                resolve_module_specifier_with_configs(file, &re.specifier, file_set, path_configs)
+            {
+                let nested = collect_export_candidates(
+                    &target_file,
+                    &re.remote,
+                    modules,
+                    file_set,
+                    path_configs,
+                    visited,
+                );
                 out.extend(nested);
             }
         }
@@ -1679,12 +2179,15 @@ fn collect_export_candidates(
     // 4. `export * from './other'` (never re-exports `default` per ES module spec).
     if export_name != "default" && out.is_empty() {
         for spec in &module.star_re_exports {
-            if let Some(target_file) = resolve_module_specifier(file, spec, file_set) {
+            if let Some(target_file) =
+                resolve_module_specifier_with_configs(file, spec, file_set, path_configs)
+            {
                 let nested = collect_export_candidates(
                     &target_file,
                     export_name,
                     modules,
                     file_set,
+                    path_configs,
                     visited,
                 );
                 out.extend(nested);
@@ -2128,5 +2631,179 @@ export class Worker {
                 && t.fn_name == "helper"
                 && e.resolution_method == ResolutionMethod::SelfMethodOnInherentImpl
         }));
+    }
+
+    #[test]
+    fn reports_structured_diagnostics_for_malformed_and_missing_blobs() {
+        let dir = init_repo(&[
+            ("package.json", "{}"),
+            (
+                "src/broken.js",
+                "export function broken( { return 1;\nexport function okAfter() { return 2; }\n",
+            ),
+            (
+                "src/good.ts",
+                "import { missingFn } from './does_not_exist';\nexport function run() { return missingFn(); }\n",
+            ),
+        ]);
+
+        let mut files = git::list_js_ts_files(dir.path(), "HEAD").unwrap();
+        files.push("src/missing_blob.ts".to_string());
+        files.sort();
+
+        let g = build_js_ts_graph(dir.path(), "HEAD", &files).unwrap();
+
+        // Missing blob must emit UnreadableFile diagnostic without aborting valid files.
+        assert!(
+            g.diagnostics.iter().any(|d| {
+                d.file == "src/missing_blob.ts"
+                    && d.stage == "blob_read"
+                    && d.category == "UnreadableFile"
+            }),
+            "expected UnreadableFile diagnostic: {:?}",
+            g.diagnostics
+        );
+        // Malformed JS file must emit SyntaxError diagnostic while still keeping recovered symbols.
+        assert!(
+            g.diagnostics.iter().any(|d| {
+                d.file == "src/broken.js" && d.stage == "syntax" && d.category == "SyntaxError"
+            }),
+            "expected SyntaxError diagnostic: {:?}",
+            g.diagnostics
+        );
+        // Valid file must still be analyzed and unresolved import recorded separately.
+        assert!(
+            g.nodes
+                .iter()
+                .any(|n| n.id.file == "src/good.ts" && n.id.fn_name == "run")
+        );
+        assert!(g.unresolved_calls.iter().any(|u| {
+            u.call_site_file == "src/good.ts"
+                && u.callee_name == "missingFn"
+                && u.reason == UnresolvedReason::UnresolvableImport
+        }));
+    }
+
+    #[test]
+    fn diagnostics_are_sorted_deterministically() {
+        let dir = init_repo(&[
+            ("src/z.js", "export function z( {"),
+            ("src/a.js", "export function a( {"),
+        ]);
+        let files = git::list_js_ts_files(dir.path(), "HEAD").unwrap();
+        let g1 = build_js_ts_graph(dir.path(), "HEAD", &files).unwrap();
+        let g2 = build_js_ts_graph(dir.path(), "HEAD", &files).unwrap();
+        assert_eq!(g1.diagnostics, g2.diagnostics);
+        assert_eq!(g1.diagnostics.len(), 2);
+        assert_eq!(g1.diagnostics[0].file, "src/a.js");
+        assert_eq!(g1.diagnostics[1].file, "src/z.js");
+    }
+
+    #[test]
+    fn resolves_tsconfig_jsonc_paths_and_barrel_reexports() {
+        let dir = init_repo(&[
+            ("frontend/package.json", "{}"),
+            (
+                "frontend/tsconfig.app.json",
+                r#"{
+  /* Bundler config with comments and trailing comma */
+  "compilerOptions": {
+    // Path alias used by React/Vite apps
+    "paths": {
+      "@/*": ["./src/*",],
+    },
+  },
+}"#,
+            ),
+            (
+                "frontend/src/lib/utils.ts",
+                "export function cn(x: string): string { return x; }\n",
+            ),
+            (
+                "frontend/src/components/Button.tsx",
+                "import { cn } from '@/lib/utils';\nexport function Button() { return cn('btn'); }\n",
+            ),
+            (
+                "frontend/src/i18n/index.ts",
+                "export function useTranslation() { return { t: (k: string) => k }; }\n",
+            ),
+            (
+                "frontend/src/pages/Home.tsx",
+                r#"
+import { Button } from '@/components/Button';
+import { useTranslation } from '@/i18n';
+import { useState } from 'react';
+export function Home() {
+  useState(0);
+  useTranslation();
+  return <Button />;
+}
+"#,
+            ),
+        ]);
+
+        let files = git::list_js_ts_files(dir.path(), "HEAD").unwrap();
+        let g = build_js_ts_graph(dir.path(), "HEAD", &files).unwrap();
+        let pairs: Vec<(&str, &str)> = g
+            .edges
+            .iter()
+            .map(|(c, t, _)| (c.fn_name.as_str(), t.fn_name.as_str()))
+            .collect();
+        assert!(pairs.contains(&("Button", "cn")), "got {pairs:?}");
+        assert!(pairs.contains(&("Home", "Button")), "got {pairs:?}");
+        assert!(pairs.contains(&("Home", "useTranslation")), "got {pairs:?}");
+        // External react hook must remain unresolved.
+        assert!(g.unresolved_calls.iter().any(|u| {
+            u.callee_name == "useState" && u.reason == UnresolvedReason::UnresolvableImport
+        }));
+    }
+
+    #[test]
+    fn ambiguous_tsconfig_alias_targets_stay_unresolved() {
+        let dir = init_repo(&[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./a/*", "./b/*"] } } }"#,
+            ),
+            ("a/shared.ts", "export function helper() { return 1; }\n"),
+            ("b/shared.ts", "export function helper() { return 2; }\n"),
+            (
+                "src/main.ts",
+                "import { helper } from '@/shared';\nexport function run() { return helper(); }\n",
+            ),
+        ]);
+        let files = git::list_js_ts_files(dir.path(), "HEAD").unwrap();
+        let g = build_js_ts_graph(dir.path(), "HEAD", &files).unwrap();
+        assert!(
+            g.edges.is_empty(),
+            "ambiguous tsconfig paths must not fabricate an edge: {:?}",
+            g.edges
+        );
+    }
+
+    #[test]
+    fn external_package_calls_separated_from_broken_internal_imports() {
+        let dir = init_repo(&[(
+            "src/app.ts",
+            r#"import { useState } from 'react';
+import { readFileSync } from 'node:fs';
+import { missingLocal } from './does_not_exist';
+import { missingAlias } from '@/missing_mod';
+export function run() {
+    useState(0);
+    readFileSync('a');
+    missingLocal();
+    missingAlias();
+}
+"#,
+        )]);
+        let files = git::list_js_ts_files(dir.path(), "HEAD").unwrap();
+        let g = build_js_ts_graph(dir.path(), "HEAD", &files).unwrap();
+        assert_eq!(g.unresolved_calls.len(), 4);
+        assert_eq!(
+            g.external_call_count, 2,
+            "only react and node:fs should be external; got {}",
+            g.external_call_count
+        );
     }
 }

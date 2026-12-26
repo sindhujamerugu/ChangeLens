@@ -42,29 +42,29 @@ const CATEGORY_BADGE: Record<
 > = {
   changed: {
     label: "Changed Function",
-    className: "border-cyan-accent/40 bg-cyan-accent/15 text-cyan-200",
+    className: "border-cyan-accent/40 bg-cyan-accent/15 text-sky-800",
   },
   isolated: {
     label: "Isolated Changed",
     className:
-      "border-dashed border-cyan-accent/45 bg-cyan-accent/10 text-cyan-200",
+      "border-dashed border-cyan-accent/45 bg-cyan-accent/10 text-sky-800",
   },
   direct: {
     label: "Direct Impact",
-    className: "border-orange-accent/45 bg-orange-accent/15 text-orange-200",
+    className: "border-orange-accent/45 bg-orange-accent/15 text-orange-800",
   },
   indirect: {
     label: "Indirect Impact",
-    className: "border-violet-accent/45 bg-violet-accent/15 text-violet-200",
+    className: "border-violet-accent/45 bg-violet-accent/15 text-indigo-800",
   },
   entry: {
     label: "Entry Point",
-    className: "border-emerald-accent/45 bg-emerald-accent/12 text-emerald-200",
+    className: "border-emerald-accent/45 bg-emerald-accent/12 text-emerald-800",
   },
   test: {
     label: "Test Function",
     className:
-      "border-dashed border-blue-accent/45 bg-blue-accent/10 text-blue-200",
+      "border-dashed border-blue-accent/45 bg-blue-accent/10 text-blue-800",
   },
   unchanged: {
     label: "Unchanged Dependency",
@@ -73,11 +73,11 @@ const CATEGORY_BADGE: Record<
   sink: {
     label: "Multi-Target Sink",
     className:
-      "border-dashed border-violet-accent/55 bg-violet-accent/15 text-violet-200",
+      "border-dashed border-violet-accent/55 bg-violet-accent/15 text-indigo-800",
   },
   unresolved: {
     label: "Unresolved Call",
-    className: "border-amber-accent/45 bg-amber-accent/12 text-amber-200",
+    className: "border-amber-accent/45 bg-amber-accent/12 text-amber-800",
   },
   intermediate: {
     label: "Call Path Step",
@@ -116,7 +116,7 @@ function RelationButton({
         {entry.node.data.sourceFile}
       </div>
       {entry.callSite && (
-        <div className="mt-1.5 font-mono text-[10px] text-cyan-300/90">
+        <div className="mt-1.5 font-mono text-[10px] text-sky-700/90">
           {entry.callSite.file}:{entry.callSite.start_line}:
           {entry.callSite.start_col}
         </div>
@@ -171,7 +171,7 @@ export function NodeInspector({
           <button
             type="button"
             onClick={onJumpToUnresolved}
-            className="mt-5 flex w-full items-center justify-between gap-2 rounded-xl border border-amber-accent/35 bg-amber-accent/10 px-3.5 py-2.5 text-left text-xs font-medium text-amber-200 transition-colors hover:border-amber-accent/60 hover:bg-amber-accent/15"
+            className="mt-5 flex w-full items-center justify-between gap-2 rounded-xl border border-amber-accent/35 bg-amber-accent/10 px-3.5 py-2.5 text-left text-xs font-medium text-amber-800 transition-colors hover:border-amber-accent/60 hover:bg-amber-accent/15"
           >
             <span className="inline-flex items-center gap-2">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -256,7 +256,7 @@ export function NodeInspector({
                 onClick={() => onFocusNode(selectedNode.id)}
                 aria-label="Focus selected node on canvas"
                 title="Focus node on canvas"
-                className="rounded-lg border border-border-subtle p-1.5 text-ink-muted transition-colors hover:bg-canvas hover:text-cyan-200"
+                className="rounded-lg border border-border-subtle p-1.5 text-ink-muted transition-colors hover:bg-canvas hover:text-sky-800"
               >
                 <Crosshair className="h-3.5 w-3.5" />
               </button>
@@ -333,7 +333,7 @@ export function NodeInspector({
                 <div className="text-[10px] uppercase tracking-wider text-ink-subtle">
                   Direct Callers
                 </div>
-                <div className="mt-1 font-mono text-base font-semibold text-orange-200">
+                <div className="mt-1 font-mono text-base font-semibold text-orange-800">
                   {relations.directCallers.length}
                 </div>
               </div>
@@ -341,7 +341,7 @@ export function NodeInspector({
                 <div className="text-[10px] uppercase tracking-wider text-ink-subtle">
                   Indirect Callers
                 </div>
-                <div className="mt-1 font-mono text-base font-semibold text-violet-200">
+                <div className="mt-1 font-mono text-base font-semibold text-indigo-800">
                   {relations.indirectCallers.length}
                 </div>
               </div>
@@ -352,7 +352,7 @@ export function NodeInspector({
                     <div className="text-[10px] uppercase tracking-wider text-ink-subtle">
                       Match Status
                     </div>
-                    <div className="mt-1 font-mono font-semibold text-cyan-200">
+                    <div className="mt-1 font-mono font-semibold text-sky-800">
                       {ev.item.match_status}
                     </div>
                   </div>
@@ -380,10 +380,10 @@ export function NodeInspector({
 
               {ev?.kind === "unresolved" && (
                 <div className="col-span-2 rounded-xl border border-amber-accent/35 bg-amber-accent/10 p-2.5">
-                  <div className="text-[10px] uppercase tracking-wider text-amber-200/80">
+                  <div className="text-[10px] uppercase tracking-wider text-amber-800/80">
                     Unresolved Reason
                   </div>
-                  <div className="mt-1 font-mono font-semibold text-amber-200">
+                  <div className="mt-1 font-mono font-semibold text-amber-800">
                     {ev.item.reason} ({ev.item.call_kind})
                   </div>
                 </div>
@@ -391,7 +391,7 @@ export function NodeInspector({
             </div>
 
             {selectedNode.data.category === "sink" && (
-              <div className="flex items-start gap-2 rounded-xl border border-dashed border-violet-accent/45 bg-violet-accent/10 p-3 text-[11px] leading-relaxed text-violet-100">
+              <div className="flex items-start gap-2 rounded-xl border border-dashed border-violet-accent/45 bg-violet-accent/10 p-3 text-[11px] leading-relaxed text-indigo-900">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-accent" />
                 <span>
                   This neutral sink represents{" "}
@@ -418,7 +418,7 @@ export function NodeInspector({
               <button
                 type="button"
                 onClick={() => onOpenEvidence(ev)}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-cyan-accent/40 bg-cyan-accent/10 px-3 py-2 text-xs font-medium text-cyan-200 transition-colors hover:bg-cyan-accent/20"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-cyan-accent/40 bg-cyan-accent/10 px-3 py-2 text-xs font-medium text-sky-800 transition-colors hover:bg-cyan-accent/20"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span>Open Full Evidence Drawer</span>
@@ -430,7 +430,7 @@ export function NodeInspector({
         {tab === "callers" && (
           <div className="space-y-4">
             <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-orange-300">
+              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-orange-700">
                 <ArrowDownLeft className="h-3 w-3" />
                 <span>Direct Callers ({relations.directCallers.length})</span>
               </div>
@@ -452,7 +452,7 @@ export function NodeInspector({
             </div>
 
             <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-violet-300">
+              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-indigo-700">
                 <ArrowDownLeft className="h-3 w-3" />
                 <span>
                   Indirect Callers ({relations.indirectCallers.length})
@@ -480,7 +480,7 @@ export function NodeInspector({
         {tab === "callees" && (
           <div className="space-y-4">
             <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-sky-700">
                 <ArrowUpRight className="h-3 w-3" />
                 <span>
                   Resolved Callees ({relations.directCallees.length})
@@ -507,7 +507,7 @@ export function NodeInspector({
 
             {relations.unresolvedFromCaller.length > 0 && (
               <div className="space-y-2">
-                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-700">
                   <AlertTriangle className="h-3 w-3" />
                   <span>
                     Unresolved Outgoing (
@@ -530,7 +530,7 @@ export function NodeInspector({
                         className="w-full rounded-xl border border-dashed border-amber-accent/35 bg-amber-accent/5 p-2.5 text-left transition-colors hover:border-amber-accent/60"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-mono text-[11px] font-medium text-amber-200">
+                          <span className="truncate font-mono text-[11px] font-medium text-amber-800">
                             {target}
                           </span>
                           <span className="shrink-0 font-mono text-[9px] text-ink-subtle">
@@ -583,7 +583,7 @@ export function NodeInspector({
                   Call-Site Coordinate
                 </div>
                 <CallSiteCoord callSite={ev.item.call_site} />
-                <div className="rounded-xl border border-amber-accent/35 bg-amber-accent/10 p-3 text-[11px] text-amber-100">
+                <div className="rounded-xl border border-amber-accent/35 bg-amber-accent/10 p-3 text-[11px] text-amber-900">
                   Reason: <strong className="font-mono">{ev.item.reason}</strong>{" "}
                   · Call kind:{" "}
                   <strong className="font-mono">{ev.item.call_kind}</strong>

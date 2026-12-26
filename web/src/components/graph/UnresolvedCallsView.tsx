@@ -89,7 +89,7 @@ export function UnresolvedCallsView({
       {/* Honesty notice */}
       <div
         role="alert"
-        className="flex items-start gap-3 rounded-xl border border-amber-accent/40 bg-amber-accent/10 px-4 py-3 text-xs leading-relaxed text-amber-100"
+        className="flex items-start gap-3 rounded-xl border border-amber-accent/40 bg-amber-accent/10 px-4 py-3 text-xs leading-relaxed text-amber-900"
       >
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-accent" />
         <div>
@@ -124,7 +124,7 @@ export function UnresolvedCallsView({
               className={cn(
                 "rounded-full border px-2.5 py-1 text-[10px] font-medium transition-colors",
                 categoryFilter === "ALL"
-                  ? "border-cyan-accent/50 bg-cyan-accent/15 text-cyan-100"
+                  ? "border-cyan-accent/50 bg-cyan-accent/15 text-sky-900"
                   : "border-border-subtle bg-canvas/50 text-ink-muted hover:text-ink",
               )}
             >
@@ -141,7 +141,7 @@ export function UnresolvedCallsView({
                 className={cn(
                   "rounded-full border px-2.5 py-1 text-[10px] font-medium transition-colors",
                   categoryFilter === category
-                    ? "border-amber-accent/55 bg-amber-accent/18 text-amber-100"
+                    ? "border-amber-accent/55 bg-amber-accent/18 text-amber-900"
                     : "border-border-subtle bg-canvas/50 text-ink-muted hover:text-ink-secondary",
                 )}
               >
@@ -184,7 +184,7 @@ export function UnresolvedCallsView({
                 className={cn(
                   "rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors",
                   kindFilter === kind
-                    ? "border-amber-accent/45 bg-amber-accent/15 text-amber-200"
+                    ? "border-amber-accent/45 bg-amber-accent/15 text-amber-800"
                     : "border-border-subtle bg-canvas/55 text-ink-muted hover:text-ink",
                 )}
               >
@@ -225,7 +225,7 @@ export function UnresolvedCallsView({
                 className={cn(
                   "rounded-full border px-2.5 py-1 font-mono text-[10px] transition-colors",
                   reasonFilter === reason
-                    ? "border-amber-accent/50 bg-amber-accent/15 text-amber-200"
+                    ? "border-amber-accent/50 bg-amber-accent/15 text-amber-800"
                     : "border-border-subtle bg-canvas/50 text-ink-muted hover:text-ink-secondary",
                 )}
               >
@@ -268,7 +268,7 @@ export function UnresolvedCallsView({
                     }
                     className="cursor-pointer transition-colors hover:bg-amber-accent/5"
                   >
-                    <td className="max-w-[210px] truncate px-4 py-2.5 font-mono font-semibold text-amber-200">
+                    <td className="max-w-[210px] truncate px-4 py-2.5 font-mono font-semibold text-amber-800">
                       {target}
                     </td>
                     <td
@@ -290,7 +290,7 @@ export function UnresolvedCallsView({
                       {category}
                     </td>
                     <td className="whitespace-nowrap px-4 py-2.5">
-                      <span className="rounded border border-amber-accent/35 bg-amber-accent/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                      <span className="rounded border border-amber-accent/35 bg-amber-accent/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800">
                         {u.reason}
                       </span>
                     </td>

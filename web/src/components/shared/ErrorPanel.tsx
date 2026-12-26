@@ -37,10 +37,10 @@ export function ErrorPanel({
     <div
       role="alert"
       className={cn(
-        "rounded-2xl border p-5",
+        "cl-page-enter rounded-2xl border p-5 shadow-xs",
         isCancelled
-          ? "border-amber-accent/35 bg-amber-accent/10 text-amber-100"
-          : "border-rose-accent/35 bg-rose-accent/10 text-rose-100",
+          ? "border-amber-200 bg-gradient-to-br from-amber-50 to-white text-amber-900"
+          : "border-red-200 bg-gradient-to-br from-red-50 to-white text-red-900",
         className,
       )}
     >
@@ -62,11 +62,11 @@ export function ErrorPanel({
                     : "Analysis Request Failed"}
               </span>
               {error.status > 0 && (
-                <span className="rounded-md border border-current/25 bg-black/25 px-1.5 py-0.5 font-mono text-[11px]">
+                <span className="rounded-md border border-current/25 bg-zinc-900/5 px-1.5 py-0.5 font-mono text-[11px]">
                   HTTP {error.status}
                 </span>
               )}
-              <span className="rounded-md border border-current/25 bg-black/25 px-1.5 py-0.5 font-mono text-[11px]">
+              <span className="rounded-md border border-current/25 bg-zinc-900/5 px-1.5 py-0.5 font-mono text-[11px]">
                 {error.code}
               </span>
             </div>
@@ -84,7 +84,7 @@ export function ErrorPanel({
             <button
               type="button"
               onClick={handleCopyCode}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-current/20 bg-black/20 px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-black/35"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-current/20 bg-white/80 px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-white"
             >
               {copied ? (
                 <>
@@ -103,7 +103,7 @@ export function ErrorPanel({
             <button
               type="button"
               onClick={onRetry}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-current/25 bg-black/25 px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-black/40"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-current/25 bg-white/80 px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-white"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Retry

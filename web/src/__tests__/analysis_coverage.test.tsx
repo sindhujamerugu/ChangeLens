@@ -126,4 +126,32 @@ describe("AnalysisCoverageBanner", () => {
     );
     expect(container).toBeEmptyDOMElement();
   });
+
+  it("renders structured parse/read diagnostics even when status is Complete", () => {
+    render(
+      <AnalysisCoverageBanner
+        compact
+        coverage={{
+          analysis_status: "Complete",
+          supported_languages: ["rust", "javascript", "typescript"],
+          total_changed_files: 1,
+          analyzed_file_count: 1,
+          unsupported_file_count: 0,
+          language_counts: [],
+          unsupported_files: [],
+          diagnostics: [
+            {
+              file: "src/broken.js",
+              stage: "syntax",
+              category: "SyntaxError",
+              message: "Source contains syntax errors; extracted symbols and calls may be incomplete.",
+            },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText(/Analysis Diagnostics \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText("src/broken.js")).toBeInTheDocument();
+    expect(screen.getByText("SyntaxError")).toBeInTheDocument();
+  });
 });

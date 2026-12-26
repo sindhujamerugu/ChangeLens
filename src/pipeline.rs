@@ -44,6 +44,16 @@ pub struct LanguageFileCount {
     pub unsupported_count: usize,
 }
 
+/// Structured diagnostic emitted during file reading or parsing so failures
+/// are never silently hidden behind empty or partial analysis results.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AnalysisDiagnostic {
+    pub file: String,
+    pub stage: String,
+    pub category: String,
+    pub message: String,
+}
+
 /// Explicit analysis-coverage summary so unsupported files are never hidden.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisCoverage {
@@ -54,6 +64,7 @@ pub struct AnalysisCoverage {
     pub unsupported_file_count: usize,
     pub language_counts: Vec<LanguageFileCount>,
     pub unsupported_files: Vec<UnsupportedChangedFile>,
+    pub diagnostics: Vec<AnalysisDiagnostic>,
 }
 
 /// Classify a repo-relative path into `(extension, language_name, is_supported)`.
@@ -110,6 +121,7 @@ fn empty_coverage(status: AnalysisStatus) -> AnalysisCoverage {
         unsupported_file_count: 0,
         language_counts: Vec::new(),
         unsupported_files: Vec::new(),
+        diagnostics: Vec::new(),
     }
 }
 
@@ -207,6 +219,83 @@ pub struct ResolvedEdgeSummary {
     pub resolution_method: graph::ResolutionMethod,
 }
 
+/// Exhaustive, mutually exclusive breakdown of all extracted call sites.
+/// Invariant: `total_call_sites == resolved_call_sites + ambiguous_call_sites +
+/// unsupported_call_sites + unresolved_call_sites`.
+///
+/// `external_call_sites` and `internal_unresolved_call_sites` further partition
+/// `unresolved_call_sites` (invariant: `unresolved_call_sites == external_call_sites +
+/// internal_unresolved_call_sites`) so external package calls are never mistaken
+/// for missing internal project dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionMetrics {
+    pub total_call_sites: usize,
+    pub resolved_call_sites: usize,
+    pub ambiguous_call_sites: usize,
+    pub unsupported_call_sites: usize,
+    pub unresolved_call_sites: usize,
+    pub external_call_sites: usize,
+    pub internal_unresolved_call_sites: usize,
+    pub resolution_ratio_pct: Option<u8>,
+}
+
+impl ResolutionMetrics {
+    pub fn compute(resolved_count: usize, unresolved: &[graph::UnresolvedCall]) -> Self {
+        Self::compute_with_external(resolved_count, unresolved, 0)
+    }
+
+    pub fn compute_with_external(
+        resolved_count: usize,
+        unresolved: &[graph::UnresolvedCall],
+        external_count: usize,
+    ) -> Self {
+        let mut ambiguous = 0usize;
+        let mut unsupported = 0usize;
+        let mut other_unresolved = 0usize;
+        for u in unresolved {
+            match u.reason {
+                graph::UnresolvedReason::Ambiguous
+                | graph::UnresolvedReason::AmbiguousImportClassification
+                | graph::UnresolvedReason::AmbiguousModuleFile => ambiguous += 1,
+                graph::UnresolvedReason::ComplexCallee
+                | graph::UnresolvedReason::InsideClosure
+                | graph::UnresolvedReason::UnsupportedBindingForm
+                | graph::UnresolvedReason::FunctionBodyImport
+                | graph::UnresolvedReason::HeuristicCrateRoot
+                | graph::UnresolvedReason::SharedFileOwnership
+                | graph::UnresolvedReason::CrossCrateCallNotSupported
+                | graph::UnresolvedReason::NoCrateRootFound => unsupported += 1,
+                _ => other_unresolved += 1,
+            }
+        }
+        let external = external_count.min(other_unresolved);
+        let internal_unresolved = other_unresolved.saturating_sub(external);
+        let total = resolved_count + ambiguous + unsupported + other_unresolved;
+        // Resolution ratio for non-external calls (external package calls are excluded
+        // so library-heavy repos are not penalized as unresolvable internal code).
+        let internal_total = resolved_count + ambiguous + unsupported + internal_unresolved;
+        let ratio = if internal_total > 0 {
+            Some(
+                (((resolved_count as u64 * 100) + (internal_total as u64 / 2))
+                    / internal_total as u64)
+                    .min(100) as u8,
+            )
+        } else {
+            None
+        };
+        ResolutionMetrics {
+            total_call_sites: total,
+            resolved_call_sites: resolved_count,
+            ambiguous_call_sites: ambiguous,
+            unsupported_call_sites: unsupported,
+            unresolved_call_sites: other_unresolved,
+            external_call_sites: external,
+            internal_unresolved_call_sites: internal_unresolved,
+            resolution_ratio_pct: ratio,
+        }
+    }
+}
+
 /// Complete Phase 2 graph + impact result bundle.
 #[derive(Debug)]
 pub struct Phase2Analysis {
@@ -214,6 +303,7 @@ pub struct Phase2Analysis {
     pub crate_root_count: usize,
     pub node_count: usize,
     pub edge_count: usize,
+    pub resolution_metrics: ResolutionMetrics,
     pub resolved_edges: Vec<ResolvedEdgeSummary>,
     pub ownership_map: BTreeMap<String, graph::FileOwnership>,
     pub match_entries: Vec<(impact::ChangedFunctionRef, impact::MatchResult)>,
@@ -226,6 +316,7 @@ pub struct Phase2Analysis {
 #[derive(Debug)]
 pub struct Phase3Analysis {
     pub assessment: scorer::RiskAssessment,
+    pub intelligence: Option<scorer::RiskIntelligenceReport>,
     pub collection_caveats: Vec<String>,
 }
 
@@ -471,7 +562,30 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
     } else {
         AnalysisStatus::Complete
     };
-    let coverage = AnalysisCoverage {
+    let mut coverage_diagnostics: Vec<AnalysisDiagnostic> = Vec::new();
+    for fa in &files {
+        let path = if !fa.file_diff.new_path.is_empty() {
+            &fa.file_diff.new_path
+        } else {
+            &fa.file_diff.old_path
+        };
+        for w in &fa.warnings {
+            let category = if w.to_lowercase().contains("blob") {
+                "UnreadableFile"
+            } else {
+                "ParseError"
+            };
+            coverage_diagnostics.push(AnalysisDiagnostic {
+                file: path.clone(),
+                stage: "phase1_extract".to_string(),
+                category: category.to_string(),
+                message: w.clone(),
+            });
+        }
+    }
+    coverage_diagnostics.sort();
+
+    let mut coverage = AnalysisCoverage {
         analysis_status,
         supported_languages: SUPPORTED_LANGUAGES
             .iter()
@@ -482,6 +596,7 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
         unsupported_file_count,
         language_counts: lang_buckets.into_values().collect(),
         unsupported_files,
+        diagnostics: coverage_diagnostics,
     };
 
     if !req.include_graph {
@@ -528,9 +643,20 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
     };
 
     // Merge separate JS/JSX/TS/TSX conservative graph into the unified GraphBundle.
+    let mut external_call_count: usize = 0;
     if !js_ts_files.is_empty() {
         let js_data = lang_js::build_js_ts_graph(&req.repo_path, &req.target_ref, &js_ts_files)
             .map_err(classify_git_error)?;
+        external_call_count = js_data.external_call_count;
+        for d in js_data.diagnostics {
+            coverage.diagnostics.push(AnalysisDiagnostic {
+                file: d.file,
+                stage: d.stage,
+                category: d.category,
+                message: d.message,
+            });
+        }
+        coverage.diagnostics.sort();
         for node in js_data.nodes {
             if !bundle.node_lookup.contains_key(&node.id) {
                 let id = node.id.clone();
@@ -683,9 +809,15 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
         })
         .collect();
 
+    let resolution_metrics = ResolutionMetrics::compute_with_external(
+        bundle.graph.edge_count(),
+        &impact_result.unresolved_calls,
+        external_call_count,
+    );
+
     // --- 3. Phase 3: Risk evidence collection & scoring --------------------
     let phase3 = if req.include_risk {
-        Some(run_phase3_risk_with_coverage(
+        Some(run_phase3_risk_with_metrics(
             &req.repo_path,
             &req.target_ref,
             &files,
@@ -695,6 +827,7 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
             &impact_result,
             &all_skipped,
             &coverage,
+            resolution_metrics,
         ))
     } else {
         None
@@ -746,6 +879,7 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
         crate_root_count: crate_roots.len(),
         node_count: bundle.graph.node_count(),
         edge_count: bundle.graph.edge_count(),
+        resolution_metrics,
         resolved_edges,
         ownership_map,
         match_entries,
@@ -769,7 +903,7 @@ pub fn analyze(req: &AnalyzeRequest) -> Result<AnalysisReport, AnalysisError> {
 }
 
 /// Collect Phase 3 evidence and compute the deterministic [`scorer::RiskAssessment`]
-/// with honest language-coverage handling.
+/// with honest language-coverage handling (backwards-compatible wrapper).
 #[allow(clippy::too_many_arguments)]
 pub fn run_phase3_risk_with_coverage(
     repo_path: &Path,
@@ -781,6 +915,38 @@ pub fn run_phase3_risk_with_coverage(
     impact_result: &impact::ImpactResult,
     all_skipped: &[impact::SkippedChanged],
     coverage: &AnalysisCoverage,
+    resolved_edge_count: usize,
+) -> Phase3Analysis {
+    let resolution_metrics =
+        ResolutionMetrics::compute(resolved_edge_count, &impact_result.unresolved_calls);
+    run_phase3_risk_with_metrics(
+        repo_path,
+        target_ref,
+        files,
+        rs_files,
+        js_ts_files,
+        match_entries,
+        impact_result,
+        all_skipped,
+        coverage,
+        resolution_metrics,
+    )
+}
+
+/// Collect Phase 3 evidence using exact [`ResolutionMetrics`] (separating external,
+/// unsupported, ambiguous, and internal unresolved calls).
+#[allow(clippy::too_many_arguments)]
+pub fn run_phase3_risk_with_metrics(
+    repo_path: &Path,
+    target_ref: &str,
+    files: &[FileAnalysis],
+    rs_files: &[String],
+    js_ts_files: &[String],
+    match_entries: &[(impact::ChangedFunctionRef, impact::MatchResult)],
+    impact_result: &impact::ImpactResult,
+    all_skipped: &[impact::SkippedChanged],
+    coverage: &AnalysisCoverage,
+    resolution_metrics: ResolutionMetrics,
 ) -> Phase3Analysis {
     // When files changed but zero matched a supported static analyzer, never
     // report Low risk or zero fan-out/depth as measured evidence.
@@ -800,12 +966,57 @@ pub fn run_phase3_risk_with_coverage(
             },
         };
         let assessment = scorer::score_from_signals(&signals);
+        let hv = build_historical_validation_report(repo_path, target_ref);
+        let intelligence = scorer::assess_risk_intelligence(
+            &scorer::RiskIntelligenceInput {
+                has_any_changes: true,
+                total_changed_files: coverage.total_changed_files,
+                analyzed_changed_files: 0,
+                unsupported_changed_files: coverage.unsupported_file_count,
+                is_partial_coverage: false,
+                no_supported_files: true,
+                changed_files_with_syntax_errors: 0,
+                total_files_with_syntax_errors: 0,
+                impact_available: false,
+                direct_impacted_count: 0,
+                indirect_impacted_count: 0,
+                unique_impacted_count: 0,
+                max_impact_depth: 0,
+                important_path_count: 0,
+                added_function_count: 0,
+                modified_function_count: 0,
+                deleted_function_count: 0,
+                changed_lines_added: 0,
+                changed_lines_deleted: 0,
+                matched_changed_function_count: 0,
+                skipped_change_count: all_skipped.len(),
+                max_file_churn_90d: None,
+                churn_complete: false,
+                public_api_change_count: None,
+                test_signal_available: false,
+                repo_has_tests: false,
+                has_inline_tests: false,
+                associated_test_file_count: 0,
+                changed_test_file_count: 0,
+                unrelated_changed_test_file_count: 0,
+                per_file_test_protection: None,
+                resolved_edge_count: resolution_metrics.resolved_call_sites,
+                unresolved_call_count: impact_result.unresolved_calls.len(),
+                ambiguous_call_count: resolution_metrics.ambiguous_call_sites,
+                unsupported_call_count: resolution_metrics.unsupported_call_sites,
+                external_call_count: resolution_metrics.external_call_sites,
+                internal_unresolved_call_count: resolution_metrics.internal_unresolved_call_sites,
+                historical_validation: Some(hv),
+            },
+            scorer::RiskWeights::default(),
+        );
         let collection_caveats = vec![format!(
             "No supported source files were analyzed: all {} changed file(s) use unsupported languages/file types. Impact, churn, and test-protection signals are marked Unavailable rather than zero.",
             coverage.unsupported_file_count
         )];
         return Phase3Analysis {
             assessment,
+            intelligence: Some(intelligence),
             collection_caveats,
         };
     }
@@ -885,6 +1096,158 @@ pub fn run_phase3_risk_with_coverage(
     let unique_impacted_function_count = fan_out.as_ref().map_or(0, |f| f.unique_impacted_count);
     let max_impact_depth = depth.as_ref().map_or(0, |d| d.max_impact_depth);
 
+    let mut added_fn_count = 0usize;
+    let mut modified_fn_count = 0usize;
+    let mut deleted_fn_count = 0usize;
+    let mut changed_lines_added = 0usize;
+    let mut changed_lines_deleted = 0usize;
+    let mut changed_test_paths: BTreeSet<String> = BTreeSet::new();
+    for fa in files {
+        let p = if !fa.file_diff.new_path.is_empty() {
+            &fa.file_diff.new_path
+        } else {
+            &fa.file_diff.old_path
+        };
+        if git::is_js_ts_test_path(p) || p.split('/').any(|seg| seg == "tests") {
+            changed_test_paths.insert(p.clone());
+        }
+        for r in &fa.file_diff.new_ranges {
+            if r.end >= r.start {
+                changed_lines_added =
+                    changed_lines_added.saturating_add((r.end - r.start + 1) as usize);
+            }
+        }
+        for r in &fa.file_diff.old_ranges {
+            if r.end >= r.start {
+                changed_lines_deleted =
+                    changed_lines_deleted.saturating_add((r.end - r.start + 1) as usize);
+            }
+        }
+        for cf in &fa.classified_functions {
+            match cf.kind {
+                FunctionChangeKind::Added => added_fn_count += 1,
+                FunctionChangeKind::Modified => modified_fn_count += 1,
+                FunctionChangeKind::Deleted => deleted_fn_count += 1,
+            }
+        }
+    }
+
+    let (max_file_churn_90d, churn_complete) = match churn.as_ref() {
+        Some(c) => (
+            c.files.iter().map(|f| f.distinct_commit_count).max(),
+            c.status == git::ChurnStatus::Complete && !c.truncated,
+        ),
+        None => (None, false),
+    };
+
+    let (
+        test_avail,
+        repo_has_tests,
+        has_inline_tests,
+        assoc_test_count,
+        associated_changed_test_file_count,
+        unrelated_changed_test_file_count,
+    ) = match test_protection.as_ref() {
+        Some(t) => {
+            let assoc_set: BTreeSet<&str> = t
+                .associated_integration_test_files
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let assoc_changed = changed_test_paths
+                .iter()
+                .filter(|p| assoc_set.contains(p.as_str()))
+                .count();
+            let unrel_changed = changed_test_paths.len().saturating_sub(assoc_changed);
+            (
+                true,
+                t.repo_has_tests,
+                t.has_inline_tests,
+                t.associated_integration_test_files.len(),
+                assoc_changed,
+                unrel_changed,
+            )
+        }
+        None => (false, false, false, 0, 0, changed_test_paths.len()),
+    };
+
+    // Deduplicate parse/syntax error diagnostics by unique file path so one
+    // malformed file is never counted multiple times. Strictly exclude warnings
+    // and unsupported-language notices.
+    let mut syntax_error_files: BTreeSet<String> = BTreeSet::new();
+    for d in &coverage.diagnostics {
+        if matches!(
+            d.category.as_str(),
+            "SyntaxError" | "ParseError" | "UnreadableFile"
+        ) {
+            syntax_error_files.insert(d.file.clone());
+        }
+    }
+    let total_files_with_syntax_errors = syntax_error_files.len();
+    let changed_files_with_syntax_errors = target_files
+        .iter()
+        .filter(|f| syntax_error_files.contains(*f))
+        .count();
+
+    // Per-file aggregated test protection for Risk Intelligence v2.
+    let per_file_test_protection = if let Some(ref tp) = test_protection {
+        collect_per_file_test_protection(
+            repo_path,
+            target_ref,
+            files,
+            &target_files,
+            &changed_test_paths,
+            tp.repo_has_tests,
+        )
+    } else {
+        None
+    };
+
+    let hv = build_historical_validation_report(repo_path, target_ref);
+    let intelligence = scorer::assess_risk_intelligence(
+        &scorer::RiskIntelligenceInput {
+            has_any_changes: coverage.total_changed_files > 0,
+            total_changed_files: coverage.total_changed_files,
+            analyzed_changed_files: coverage.analyzed_file_count,
+            unsupported_changed_files: coverage.unsupported_file_count,
+            is_partial_coverage: coverage.analysis_status == AnalysisStatus::Partial,
+            no_supported_files: coverage.analysis_status == AnalysisStatus::NoSupportedFiles,
+            changed_files_with_syntax_errors,
+            total_files_with_syntax_errors,
+            impact_available: !impact_unavailable,
+            direct_impacted_count: fan_out.as_ref().map_or(0, |f| f.direct_impacted_count),
+            indirect_impacted_count: fan_out.as_ref().map_or(0, |f| f.indirect_impacted_count),
+            unique_impacted_count: unique_impacted_function_count,
+            max_impact_depth,
+            important_path_count: impact_result.impacted.len(),
+            added_function_count: added_fn_count,
+            modified_function_count: modified_fn_count,
+            deleted_function_count: deleted_fn_count,
+            changed_lines_added,
+            changed_lines_deleted,
+            matched_changed_function_count: matched_ids.len(),
+            skipped_change_count: all_skipped.len(),
+            max_file_churn_90d,
+            churn_complete,
+            public_api_change_count: None,
+            test_signal_available: test_avail,
+            repo_has_tests,
+            has_inline_tests,
+            associated_test_file_count: assoc_test_count,
+            changed_test_file_count: associated_changed_test_file_count,
+            unrelated_changed_test_file_count,
+            per_file_test_protection,
+            resolved_edge_count: resolution_metrics.resolved_call_sites,
+            unresolved_call_count: impact_result.unresolved_calls.len(),
+            ambiguous_call_count: resolution_metrics.ambiguous_call_sites,
+            unsupported_call_count: resolution_metrics.unsupported_call_sites,
+            external_call_count: resolution_metrics.external_call_sites,
+            internal_unresolved_call_count: resolution_metrics.internal_unresolved_call_sites,
+            historical_validation: Some(hv),
+        },
+        scorer::RiskWeights::default(),
+    );
+
     let signals = scorer::ScoringSignals {
         fan_out,
         depth,
@@ -903,8 +1266,204 @@ pub fn run_phase3_risk_with_coverage(
     let assessment = scorer::score_from_signals(&signals);
     Phase3Analysis {
         assessment,
+        intelligence: Some(intelligence),
         collection_caveats,
     }
+}
+
+fn build_historical_validation_report(
+    repo_path: &Path,
+    target_ref: &str,
+) -> scorer::HistoricalValidationReport {
+    match git::scan_historical_validation_signals(repo_path, target_ref, 200) {
+        Ok(scan) => scorer::HistoricalValidationReport {
+            feasible: false,
+            commits_inspected: scan.commits_inspected,
+            fix_keyword_commits: scan.fix_keyword_commits,
+            revert_commits: scan.revert_commits,
+            truncated: scan.truncated,
+            summary: format!(
+                "Inspected {} first-parent commit(s) ({} fix-keyword, {} revert). Historical validation is not yet feasible reliably because commit messages alone cannot prove which earlier change caused a later fix; this data is excluded from the risk score.",
+                scan.commits_inspected, scan.fix_keyword_commits, scan.revert_commits
+            ),
+        },
+        Err(e) => scorer::HistoricalValidationReport {
+            feasible: false,
+            commits_inspected: 0,
+            fix_keyword_commits: 0,
+            revert_commits: 0,
+            truncated: false,
+            summary: format!(
+                "Historical validation metadata could not be collected ({e:#}); excluded from risk score."
+            ),
+        },
+    }
+}
+
+fn is_test_source_path(path: &str) -> bool {
+    git::is_js_ts_test_path(path) || path.split('/').any(|seg| seg == "tests")
+}
+
+/// Evaluate static test protection independently for each changed production
+/// (non-test) source file and aggregate using half-up integer mean.
+///
+/// Prevents a handful of matching changed test files from awarding maximum test
+/// protection to an entire large multi-file diff.
+fn collect_per_file_test_protection(
+    repo_path: &Path,
+    target_ref: &str,
+    files: &[FileAnalysis],
+    target_files: &BTreeSet<String>,
+    changed_test_paths: &BTreeSet<String>,
+    repo_has_tests: bool,
+) -> Option<scorer::PerFileTestProtection> {
+    let prod_files: Vec<String> = target_files
+        .iter()
+        .filter(|p| !is_test_source_path(p))
+        .cloned()
+        .collect();
+
+    if prod_files.is_empty() {
+        return Some(scorer::PerFileTestProtection {
+            total_production_files: 0,
+            files_with_assoc_tests_changed: 0,
+            files_with_static_tests_only: 0,
+            files_without_detected_tests: 0,
+            aggregated_risk_score: 0,
+            repo_has_tests,
+        });
+    }
+
+    if !repo_has_tests {
+        return Some(scorer::PerFileTestProtection {
+            total_production_files: prod_files.len(),
+            files_with_assoc_tests_changed: 0,
+            files_with_static_tests_only: 0,
+            files_without_detected_tests: prod_files.len(),
+            aggregated_risk_score: 100,
+            repo_has_tests: false,
+        });
+    }
+
+    // Index changed function names per target file.
+    let mut fns_by_file: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for fa in files {
+        if !fa.file_diff.new_path.is_empty() {
+            let entry = fns_by_file
+                .entry(fa.file_diff.new_path.as_str())
+                .or_default();
+            for cf in &fa.classified_functions {
+                entry.insert(cf.name.as_str());
+            }
+        }
+    }
+
+    // Load identifier sets once per test file (deterministic BTreeMap).
+    let rs_test_files = git::list_test_rs_files(repo_path, target_ref).unwrap_or_default();
+    let js_test_files = git::list_js_ts_test_files(repo_path, target_ref).unwrap_or_default();
+    let mut test_idents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for tf in rs_test_files.into_iter().chain(js_test_files.into_iter()) {
+        if let Ok(src) = git::read_blob(repo_path, target_ref, &tf) {
+            test_idents.insert(tf, extract_code_identifiers(&src));
+        }
+    }
+
+    let mut total_score: u64 = 0;
+    let mut files_with_assoc_tests_changed = 0usize;
+    let mut files_with_static_tests_only = 0usize;
+    let mut files_without_detected_tests = 0usize;
+
+    for file in &prod_files {
+        let is_rs = file.ends_with(".rs");
+        let has_inline = if is_rs {
+            git::read_blob(repo_path, target_ref, file)
+                .ok()
+                .and_then(|src| parser::find_test_items(&src).ok())
+                .is_some_and(|info| info.has_inline_tests)
+        } else {
+            false
+        };
+
+        // Per-file matching tokens: exclude generic stems/function names.
+        let mut tokens: BTreeSet<String> = BTreeSet::new();
+        if let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+            && !matches!(
+                stem,
+                "lib" | "main" | "mod" | "index" | "app" | "utils" | "types" | "config"
+            )
+        {
+            tokens.insert(stem.to_string());
+        }
+        if let Some(fns) = fns_by_file.get(file.as_str()) {
+            for name in fns {
+                if !matches!(
+                    *name,
+                    "main"
+                        | "new"
+                        | "default"
+                        | "from"
+                        | "into"
+                        | "fmt"
+                        | "constructor"
+                        | "render"
+                        | "setup"
+                        | "run"
+                        | "init"
+                ) {
+                    tokens.insert((*name).to_string());
+                }
+            }
+        }
+
+        let mut has_assoc = false;
+        let mut assoc_changed = false;
+        if !tokens.is_empty() {
+            for (tf, idents) in &test_idents {
+                // Only associate Rust tests with Rust files and JS/TS tests with JS/TS files.
+                let tf_is_rs = tf.ends_with(".rs");
+                if tf_is_rs != is_rs {
+                    continue;
+                }
+                if tokens.iter().any(|tok| idents.contains(tok)) {
+                    has_assoc = true;
+                    if changed_test_paths.contains(tf) {
+                        assoc_changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let file_score: u8 = if assoc_changed && has_assoc && has_inline {
+            files_with_assoc_tests_changed += 1;
+            10
+        } else if assoc_changed && (has_assoc || has_inline) {
+            files_with_assoc_tests_changed += 1;
+            20
+        } else if has_inline && has_assoc {
+            files_with_static_tests_only += 1;
+            40
+        } else if has_inline || has_assoc {
+            files_with_static_tests_only += 1;
+            60
+        } else {
+            files_without_detected_tests += 1;
+            80
+        };
+        total_score += u64::from(file_score);
+    }
+
+    let n = prod_files.len() as u64;
+    let avg = ((total_score + n / 2) / n).min(100) as u8;
+
+    Some(scorer::PerFileTestProtection {
+        total_production_files: prod_files.len(),
+        files_with_assoc_tests_changed,
+        files_with_static_tests_only,
+        files_without_detected_tests,
+        aggregated_risk_score: avg,
+        repo_has_tests: true,
+    })
 }
 
 fn collect_test_protection_signal_multilang(
@@ -1098,6 +1657,7 @@ pub fn run_phase3_risk(
     let assessment = scorer::score_from_signals(&signals);
     Phase3Analysis {
         assessment,
+        intelligence: None,
         collection_caveats,
     }
 }

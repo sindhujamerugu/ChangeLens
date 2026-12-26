@@ -21,22 +21,22 @@ const TONE_STYLE: Record<
 > = {
   cyan: {
     border: "border-cyan-accent/30 bg-cyan-accent/5",
-    iconWrap: "bg-cyan-accent/15 text-cyan-200",
+    iconWrap: "bg-cyan-accent/15 text-sky-800",
     Icon: Sparkles,
   },
   orange: {
     border: "border-orange-accent/35 bg-orange-accent/5",
-    iconWrap: "bg-orange-accent/15 text-orange-200",
+    iconWrap: "bg-orange-accent/15 text-orange-800",
     Icon: Zap,
   },
   violet: {
     border: "border-violet-accent/35 bg-violet-accent/5",
-    iconWrap: "bg-violet-accent/15 text-violet-200",
+    iconWrap: "bg-violet-accent/15 text-indigo-800",
     Icon: GitBranch,
   },
   amber: {
     border: "border-amber-accent/35 bg-amber-accent/5",
-    iconWrap: "bg-amber-accent/15 text-amber-200",
+    iconWrap: "bg-amber-accent/15 text-amber-800",
     Icon: AlertTriangle,
   },
   slate: {
@@ -54,7 +54,7 @@ export function ImpactInsights({ insights, graphStats }: ImpactInsightsProps) {
     >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2">
-          <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-cyan-accent/30 bg-cyan-accent/10 text-cyan-200">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-cyan-accent/30 bg-cyan-accent/10 text-sky-800">
             <Lightbulb className="h-3.5 w-3.5" />
           </span>
           <div>
